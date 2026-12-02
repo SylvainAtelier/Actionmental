@@ -48,6 +48,12 @@ class TranslationTest {
         assertEquals("disabled", body["thinking"]!!.jsonObject["type"]!!.jsonPrimitive.content)
     }
 
+    @Test fun flashModelKeepsRequiredThinking() {
+        val body = Json.parseToJsonElement(MiniMaxTranslator.requestBody(request.copy(model = "MiniMax-M3.1-Flash"))).jsonObject
+        assertEquals("adaptive", body["thinking"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("low", body["output_config"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
+    }
+
     @Test fun separatesReasoningAndText() {
         val result = MiniMaxTranslator.parseResponse(response("end_turn", """{"type":"thinking","thinking":"private thought"},{"type":"text","text":"Hello"}"""))
         assertEquals("Hello", result.text)

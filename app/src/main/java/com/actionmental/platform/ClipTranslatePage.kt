@@ -195,8 +195,7 @@ internal class ClipTranslatePage(
             addView(subtitle)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         addView(historyButton, LinearLayout.LayoutParams(-2, -2))
-        // Compact text buttons carry 8dp of padding: pulling them out by as much puts the glyphs on the grid edge.
-        addView(settingsButton, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = -dp(context, 8) })
+        addView(settingsButton, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(context, 8) })
     }
     /** Wide windows: the actions close the header row, top right, after the quieter text buttons. */
     private val headerActions = LinearLayout(context).apply {
@@ -377,7 +376,7 @@ internal class ClipTranslatePage(
             addView(sourceLabel, LinearLayout.LayoutParams(0, -2, 1f))
             addView(sourceCount)
             dictate?.let { addView(it, LinearLayout.LayoutParams(-2, -2)) }
-            addView(clear, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = -dp(context, 8) })
+            addView(clear, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(context, 8) })
         }, LinearLayout.LayoutParams(-1, -2))
         addView(sourceField)
     }
@@ -426,10 +425,10 @@ internal class ClipTranslatePage(
 
     val confirm = button(tr("翻译"), ButtonStyle.PRIMARY, onConfirm)
     private val retryOrCancel = button(tr("重新翻译"), ButtonStyle.OUTLINE, onRetryOrCancel)
-    private val copy = button(tr("复制"), ButtonStyle.OUTLINE, onCopy)
-    private val actions = LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
+    private val copy = button(tr("复制"), ButtonStyle.OUTLINE, onCopy).apply {
+        iconLabel(com.actionmental.R.drawable.ic_panel_copy, tr("复制"), colors.ink)
+    }
+    private val actions = ActionRow(context, dp(context, 8)).apply {
         addView(retryOrCancel)
         addView(copy)
         addView(confirm)
@@ -583,22 +582,11 @@ internal class ClipTranslatePage(
         if (actionsInHeader != inHeader) {
             actionsInHeader = inHeader
             (actions.parent as? ViewGroup)?.removeView(actions)
-            if (inHeader) {
-                retryOrCancel.layoutParams = LinearLayout.LayoutParams(-2, -2)
-                copy.layoutParams = LinearLayout.LayoutParams(-2, -2)
-                confirm.layoutParams = LinearLayout.LayoutParams(-2, -2)
-                confirm.minWidth = dp(112)
-                confirm.minimumWidth = confirm.minWidth
-                headerActions.addView(actions, LinearLayout.LayoutParams(-2, -2))
-            } else {
-                retryOrCancel.layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-                copy.layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-                confirm.layoutParams = LinearLayout.LayoutParams(0, -2, 2f)
-                bottomBar.addView(actions, LinearLayout.LayoutParams(-1, -2))
-            }
-            // The settings glyph meets the grid edge only when nothing follows it.
-            (settingsButton.layoutParams as LinearLayout.LayoutParams).marginEnd = if (inHeader) dp(4) else -dp(8)
-            settingsButton.requestLayout()
+            // Header: natural widths, top right. Bottom bar: full width, primary last or on its own row.
+            confirm.minWidth = dp(112)
+            confirm.minimumWidth = confirm.minWidth
+            if (inHeader) headerActions.addView(actions, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+            else bottomBar.addView(actions, LinearLayout.LayoutParams(-1, -2))
             refresh()
         }
         headerActions.visibility = if (inHeader) View.VISIBLE else View.GONE
@@ -673,7 +661,10 @@ internal class ClipTranslatePage(
         instructionField.isEnabled = !inserting
         val verb = tr(action.label)
         fitHeader()
-        languageButton.text = (target?.name ?: tr("请先配置目标语言")) + "  ▾"
+        val languageLabel = target?.name ?: tr("请先配置目标语言")
+        if (languageButton.contentDescription != languageLabel) {
+            languageButton.iconLabel(com.actionmental.R.drawable.ic_panel_chevron_down, languageLabel, colors.mid, trailing = true)
+        }
         enable(languageButton, !inserting && languages.isNotEmpty())
 
         resultLabel.text = if (translating) target?.let { tr("译文") + " · " + it.name } ?: tr("译文") else tr("结果") + " · " + verb
@@ -712,9 +703,11 @@ internal class ClipTranslatePage(
         retryOrCancel.visibility = if (result != null || loading) View.VISIBLE else View.GONE
         // Copying a stale result while a retry is in flight would hand out the old text as if new.
         copy.visibility = if (result != null && !loading) View.VISIBLE else View.GONE
-        gapBefore(copy, retryOrCancel.visibility == View.VISIBLE)
-        gapBefore(confirm, retryOrCancel.visibility == View.VISIBLE || copy.visibility == View.VISIBLE)
-        retryOrCancel.text = tr(if (loading) "取消请求" else if (translating) "重新翻译" else "重新生成")
+        val retryLabel = tr(if (loading) "取消请求" else if (translating) "重新翻译" else "重新生成")
+        if (retryOrCancel.contentDescription != retryLabel) {
+            if (loading) { retryOrCancel.text = retryLabel; retryOrCancel.contentDescription = retryLabel }
+            else retryOrCancel.iconLabel(com.actionmental.R.drawable.ic_panel_retry, retryLabel, colors.ink)
+        }
         enable(retryOrCancel, !inserting && target != null && source.isNotBlank())
         enable(copy, !inserting)
         enable(historyButton, !inserting)
@@ -728,23 +721,29 @@ internal class ClipTranslatePage(
         else if (view.text.toString() != value) view.text = value
     }
 
-    private fun gapBefore(view: View, gap: Boolean) {
-        val lp = view.layoutParams as? LinearLayout.LayoutParams ?: return
-        val start = if (gap) dp(8) else 0
-        if (lp.marginStart != start) { lp.marginStart = start; view.layoutParams = lp }
-    }
-
     private fun enable(view: View, enabled: Boolean, disabledAlpha: Float = 0.5f) {
         view.isEnabled = enabled
         view.alpha = if (enabled) 1f else disabledAlpha
     }
 
-    /** Text buttons in label rows: 8dp side padding so a -8dp margin lands their glyphs on the grid edge. */
+    /** Text buttons in label rows: a quiet 36dp pill inside the 48dp target, so they read as buttons. */
     private fun <T : Button> compact(button: T): T = button.apply {
-        val side = dp(8)
-        setPadding(side, paddingTop, side, paddingBottom)
+        val side = dp(12)
+        setPadding(side, 0, side, 0)
         minWidth = dp(48)
         minimumWidth = minWidth
+        setTextColor(colors.ink)
+        val inset = dp(6)
+        val radius = dp(18).toFloat()
+        val fill = colors.field
+        val edge = colors.line
+        val pill = InsetDrawable(GradientDrawable().apply {
+            cornerRadius = radius
+            setColor(fill)
+            setStroke(dp(1).coerceAtLeast(1), edge)
+        }, 0, inset, 0, inset)
+        background = RippleDrawable(ColorStateList.valueOf(colors.ripple), pill,
+            InsetDrawable(GradientDrawable().apply { cornerRadius = radius; setColor(Color.WHITE) }, 0, inset, 0, inset))
     }
 
     /** A 48dp label row; every section starts with one so labels share a baseline across columns. */

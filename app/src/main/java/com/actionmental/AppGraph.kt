@@ -541,9 +541,13 @@ class AppGraph private constructor(context: Context) {
             tidy = ::tidyDictation,
             matchCommand = ::matchVoiceCommand,
             hasCommands = { voiceCommandShortcuts().isNotEmpty() },
+            shortcutCombo = {
+                shortcutRepository.shortcuts.value.firstOrNull { it.enabled && it.action == Action.SpeechToText }?.combo?.toString()
+            },
             scope = scope,
         ),
         canInsertText = { accessibility.captureOverlayCommitter() != null },
+        onInsertFocused = { text -> commitOrCopy("speech", text) },
         onOpenTranslationSettings = {
             appContext.startActivity(Intent(appContext, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -769,20 +773,24 @@ class AppGraph private constructor(context: Context) {
             // 面板里拿着的只是预览，上屏要全文
             val text = clipHistoryStore.fullText(entry)
             // 面板拿过焦点：输入连接若被收走，等它接回原来的输入框再写
-            accessibility.awaitInputBack()
-            val committed = withContext(Dispatchers.Main) { accessibility.commitText(text) }
+            commitOrCopy("clip", text, entry.text)
             clipHistoryStore.markUsed(entry.id)
-            if (committed) return@launch
-            val copied = clipboardWriter.write("clip", text)
-            val language = settingsRepository.settings.value.language
-            triggerHud.show(
-                TriggerFeedback(
-                    AppTranslations.translate(if (copied) "没有输入框 · 已复制" else "没有输入框，复制也失败了", language),
-                    value = ClipPolicy.preview(entry.text, 40),
-                    failed = !copied,
-                ),
-            )
         }
+    }
+
+    /** Write into whatever field has input focus now; with none, copy and say so instead of failing silently. */
+    private suspend fun commitOrCopy(label: String, text: String, preview: String = text) {
+        accessibility.awaitInputBack()
+        if (withContext(Dispatchers.Main) { accessibility.commitText(text) }) return
+        val copied = clipboardWriter.write(label, text)
+        val language = settingsRepository.settings.value.language
+        triggerHud.show(
+            TriggerFeedback(
+                AppTranslations.translate(if (copied) "没有输入框 · 已复制" else "没有输入框，复制也失败了", language),
+                value = ClipPolicy.preview(preview, 40),
+                failed = !copied,
+            ),
+        )
     }
 
     val appRotationRules = AppRotationRuleManager(

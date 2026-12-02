@@ -4,16 +4,14 @@ import android.Manifest
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
@@ -33,49 +31,14 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
-import androidx.core.content.edit
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-
-/** A shortcut a spoken request matched; it only runs after the user confirms it. */
-data class SpeechCommand(val shortcutId: String, val name: String, val combo: String)
-
-/** Choices that outlive one session; tiny, so read on demand from one preferences file. */
-class SpeechPreferences(context: Context) {
-    private val prefs: SharedPreferences = context.getSharedPreferences("speech", Context.MODE_PRIVATE)
-
-    /** Deliver a transcript without a review step. */
-    var autoDeliver: Boolean
-        get() = prefs.getBoolean("auto_deliver", true)
-        set(value) = prefs.edit { putBoolean("auto_deliver", value) }
-
-    /** Tidy transcripts with the text model; off by default, since it is a second request. */
-    var tidy: Boolean
-        get() = prefs.getBoolean("tidy", false)
-        set(value) = prefs.edit { putBoolean("tidy", value) }
-
-    /** Dictation or command, so the page opens the way it was last used. */
-    var commandMode: Boolean
-        get() = prefs.getBoolean("command_mode", false)
-        set(value) = prefs.edit { putBoolean("command_mode", value) }
-}
-
-/** What the speech page needs from the rest of the app; all of it outlives any one panel. */
-class SpeechServices(
-    val recognizer: MiniMaxSpeechRecognizer,
-    val preferences: SpeechPreferences,
-    val tidy: suspend (String) -> String?,
-    val matchCommand: suspend (String) -> SpeechCommand?,
-    val hasCommands: () -> Boolean,
-    val scope: CoroutineScope,
-)
 
 /**
  * The speech-to-text page inside the clipboard panel: record, transcribe, then insert into the field
@@ -126,9 +89,22 @@ internal class ClipSpeechPage(
     private var busy = false
     private var seconds = 0
     private var waited = 0
+    /** Upload share while it is measurable, then null; [streamed] is the transcript so far. */
+    private var uploadShare: Float? = null
+    private var uploadSent = 0L
+    private var uploadTotal = 0L
+    private var streamed = ""
+    private var tidying = false
+    /** What a tidy request works on; skipping the tidy uses it as is. */
+    private var rawTranscript = ""
+    private var lastProgressAt = 0L
+    /** No progress for [STALL_MS]: say so and offer to send again rather than spin on. */
+    private var stalled = false
+    private val main = Handler(Looper.getMainLooper())
+    private val shortcutCombo = services.shortcutCombo()
     private var notice = ""
     private var failed = false
-    private var audioFile: File? = null
+    private var take: SpeechTake? = null
     /** null until the credential check has run off the main thread. */
     private var hasToken: Boolean? = null
     private var autoDeliver = prefs.autoDeliver
@@ -234,8 +210,10 @@ internal class ClipSpeechPage(
         for (child in 0 until childCount) getChildAt(child).importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
-    private val orb = OrbView(context)
-    private val wave = WaveView(context)
+    private val orb = SpeechOrb(context, colors).apply {
+        setOnClickListener { if (tappable) { if (phase() == Phase.CONFIRM) runCommand() else advance() } }
+    }
+    private val wave = SpeechWave(context, colors)
     private val headline = TextView(context).apply {
         setTextColor(colors.ink)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
@@ -267,6 +245,14 @@ internal class ClipSpeechPage(
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
     }
+    /** The transcript as it streams in: proof of progress before the editable result. */
+    private val liveText = TextView(context).apply {
+        setTextColor(colors.mid)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        gravity = Gravity.CENTER
+        setLineSpacing(0f, 1.25f)
+        maxLines = 3
+    }
     private val status = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
@@ -275,6 +261,7 @@ internal class ClipSpeechPage(
         addView(clock, LinearLayout.LayoutParams(-1, -2))
         addView(timeBar, LinearLayout.LayoutParams(dp(200), dp(6)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(6); bottomMargin = dp(6) })
         addView(countdown, LinearLayout.LayoutParams(-1, -2))
+        addView(liveText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         addView(hint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
     }
     private val guide = LinearLayout(context).apply {
@@ -431,21 +418,31 @@ internal class ClipSpeechPage(
     private val retellButton = button(tr("重说"), ClipTranslatePage.ButtonStyle.OUTLINE) { command = null; heard = ""; begin() }
     private val dropCommandButton = button(tr("取消"), ClipTranslatePage.ButtonStyle.OUTLINE) { command = null; heard = ""; report(""); refresh() }
     private val runButton = button(tr("执行"), ClipTranslatePage.ButtonStyle.PRIMARY) { runCommand() }
-    private val actions = LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
+    private val resendButton = button(tr("重新发送"), ClipTranslatePage.ButtonStyle.PRIMARY) { resend() }
+    private val skipTidyButton = button(tr("跳过整理"), ClipTranslatePage.ButtonStyle.PRIMARY) { skipTidy() }
+    private val actions = ActionRow(context, dp(8))
+    private var shownActions: List<Button> = emptyList()
+    /** Names what the shortcut (or Enter) does right now, under the button it stands for. */
+    private val keyHint = TextView(context).apply {
+        setTextColor(colors.mid)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        gravity = Gravity.CENTER
     }
-    private var shownActions: List<Pair<Button, Float>> = emptyList()
     private val bottomBar = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         addView(View(context).apply { setBackgroundColor(colors.line) },
             LinearLayout.LayoutParams(-1, dp(1).coerceAtLeast(1)).apply { bottomMargin = dp(12) })
         addView(actions, LinearLayout.LayoutParams(-1, -2))
+        addView(keyHint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
     }
 
     private var wide: Boolean? = null
 
     init {
+        rerecordButton.iconLabel(com.actionmental.R.drawable.ic_speech_microphone, tr("重新录音"), rerecordButton.currentTextColor)
+        copyButton.iconLabel(com.actionmental.R.drawable.ic_panel_copy, tr("复制"), copyButton.currentTextColor)
+        translateQuiet.iconLabel(com.actionmental.R.drawable.ic_panel_translate, tr("翻译"), translateQuiet.currentTextColor)
+        insertButton.iconLabel(com.actionmental.R.drawable.ic_panel_insert, tr("上屏"), insertButton.currentTextColor)
         view.addView(header, LinearLayout.LayoutParams(-1, -2))
         view.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         view.addView(bottomBar, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
@@ -457,7 +454,8 @@ internal class ClipSpeechPage(
                 // Only this feature's older temporary files are eligible for cleanup.
                 val now = System.currentTimeMillis() - 1_000
                 appContext.cacheDir.listFiles { file ->
-                    file.isFile && file.name.startsWith("speech-") && file.name.endsWith(".wav") && file.lastModified() < now
+                    file.isFile && file.name.startsWith("speech-") && (file.name.endsWith(".wav") || file.name.endsWith(".aac")) &&
+                        file.lastModified() < now
                 }?.forEach { runCatching { it.delete() } }
                 hasCommands = services.hasCommands()
                 runCatching { services.recognizer.hasToken() }.getOrDefault(false)
@@ -506,7 +504,7 @@ internal class ClipSpeechPage(
         recording -> Phase.RECORDING
         finalizing -> Phase.SAVING
         busy -> Phase.WORKING
-        audioFile != null -> Phase.READY
+        take != null -> Phase.READY
         command != null -> Phase.CONFIRM
         // A dictation draft is not this mode's result: command mode starts clean.
         commanding -> Phase.IDLE
@@ -522,12 +520,10 @@ internal class ClipSpeechPage(
             Phase.READY -> transcribe()
             Phase.IDLE -> begin()
             Phase.CONFIRM -> runCommand()
-            Phase.DONE -> when {
-                route == Route.TRANSLATE -> deliver(Route.TRANSLATE)
-                insertable -> deliver(Route.INSERT)
-                else -> Unit
-            }
-            Phase.SAVING, Phase.WORKING -> Unit
+            // Without a captured field the panel writes into whatever is focused, or copies.
+            Phase.DONE -> deliver(route)
+            Phase.WORKING -> if (tidying) skipTidy()
+            Phase.SAVING -> Unit
         }
     }
 
@@ -599,7 +595,7 @@ internal class ClipSpeechPage(
         refresh()
     }
 
-    private fun onCaptured(result: Result<File>) {
+    private fun onCaptured(result: Result<SpeechTake>) {
         recorder = null
         recording = false
         finalizing = false
@@ -613,8 +609,8 @@ internal class ClipSpeechPage(
             refresh()
             return
         }
-        result.fold(onSuccess = { file ->
-            audioFile = file
+        result.fold(onSuccess = { captured ->
+            take = captured
             if (uploadWhenReady) transcribe()
             else report(tr("录音已停止，尚未上传。点「转写」后才会联网。"))
         }, onFailure = { error ->
@@ -648,25 +644,37 @@ internal class ClipSpeechPage(
     }
 
     private fun transcribe() {
-        val file = audioFile ?: return
+        val audio = take ?: return
         if (busy || disposed) return
         if (hasToken != true) { report(tr("尚未配置语音密钥，请前往语音设置。"), error = true); refresh(); return }
         report("")
         busy = true
         command = null
-        work = tr("正在转写…")
+        uploadShare = 0f
+        uploadSent = 0L
+        uploadTotal = audio.upload.length()
+        streamed = ""
+        tidying = false
+        stalled = false
+        work = tr("正在上传录音…")
         workStartedAt = SystemClock.elapsedRealtime()
+        lastProgressAt = workStartedAt
         waited = 0
         val token = ++generation
         val asCommand = commanding
         request = services.scope.launch(Dispatchers.Main.immediate) {
             try {
-                val raw = services.recognizer.transcribe(file)
+                val raw = services.recognizer.transcribe(audio.upload, audio.fallback) { progress ->
+                    main.post { if (token == generation && !disposed) onProgress(progress) }
+                }
                 if (token != generation || disposed) return@launch
                 clearAudio()
+                uploadShare = null
+                streamed = ""
                 if (asCommand) {
                     heard = raw
                     work = tr("正在匹配快捷操作…")
+                    lastProgressAt = SystemClock.elapsedRealtime()
                     refresh()
                     val attempt = runCatching { services.matchCommand(raw) }
                         .onFailure { if (it is CancellationException) throw it }
@@ -680,34 +688,84 @@ internal class ClipSpeechPage(
                     }
                     return@launch
                 }
-                var text = raw
-                if (tidy) {
-                    work = tr("正在整理口述…")
-                    refresh()
-                    val tidied = services.tidy(raw)
-                    if (token != generation || disposed) return@launch
-                    if (tidied != null) text = tidied else report(tr("整理未完成，已使用原始转写。"))
-                }
-                setDraft(text)
-                haptic(true)
-                busy = false
-                when {
-                    route == Route.TRANSLATE -> deliver(Route.TRANSLATE)
-                    autoDeliver && insertable -> deliver(Route.INSERT)
-                    notice.isEmpty() -> report(tr(if (insertable) "转写完成，可编辑后上屏、翻译或复制。" else "转写完成，可编辑后复制或填入翻译。"))
-                }
+                if (!tidy) { finishTranscript(raw); return@launch }
+                tidying = true
+                rawTranscript = raw
+                work = tr("正在整理口述…")
+                lastProgressAt = SystemClock.elapsedRealtime()
+                refresh()
+                val tidied = services.tidy(raw)
+                if (token != generation || disposed) return@launch
+                tidying = false
+                if (tidied == null) report(tr("整理未完成，已使用原始转写。"))
+                finishTranscript(tidied ?: raw)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 if (token == generation && !disposed) report(speechError(error), error = true)
             } finally {
                 if (token == generation && !disposed) {
-                    busy = false
+                    endWork()
                     refresh()
                 }
             }
         }
         refresh()
+    }
+
+    private fun onProgress(progress: SpeechProgress) {
+        lastProgressAt = SystemClock.elapsedRealtime()
+        stalled = false
+        if (progress.sent < progress.total) {
+            uploadShare = progress.sent.toFloat() / progress.total
+            uploadSent = progress.sent
+            uploadTotal = progress.total
+            work = tr("正在上传录音…")
+        } else {
+            uploadShare = null
+            streamed = progress.text
+            work = tr(if (streamed.isEmpty()) "等待识别结果…" else "正在识别…")
+        }
+        refresh()
+    }
+
+    private fun endWork() {
+        busy = false
+        tidying = false
+        stalled = false
+        uploadShare = null
+        streamed = ""
+    }
+
+    private fun finishTranscript(text: String) {
+        endWork()
+        setDraft(text)
+        haptic(true)
+        when {
+            route == Route.TRANSLATE -> deliver(Route.TRANSLATE)
+            autoDeliver && insertable -> deliver(Route.INSERT)
+            notice.isEmpty() -> report(tr("转写完成，可编辑后上屏、翻译或复制。"))
+        }
+    }
+
+    /** The raw transcript is already in hand; a slow tidy never holds it hostage. */
+    private fun skipTidy() {
+        if (!tidying) return
+        generation++
+        request?.cancel()
+        request = null
+        finishTranscript(rawTranscript)
+        refresh()
+    }
+
+    /** A stalled request is dropped and the kept recording sent again. */
+    private fun resend() {
+        if (!busy || take == null) return
+        generation++
+        request?.cancel()
+        request = null
+        endWork()
+        transcribe()
     }
 
     private fun setDraft(text: String) {
@@ -721,7 +779,7 @@ internal class ClipSpeechPage(
 
     private fun deliver(target: Route) {
         val text = draft
-        if (text.isBlank() || inserting) return
+        if (text.isBlank() || inserting || busy) return
         if (target == Route.TRANSLATE) host.toTranslation(text) else host.insert(text)
     }
 
@@ -750,14 +808,14 @@ internal class ClipSpeechPage(
         generation++
         request?.cancel()
         request = null
-        busy = false
-        report(tr(if (audioFile != null) "请求已取消；录音保留，重试可能再次计费。" else "已取消。"))
+        endWork()
+        report(tr(if (take != null) "请求已取消；录音保留，重试可能再次计费。" else "已取消。"))
         refresh()
     }
 
     private fun clearAudio() {
-        audioFile?.delete()
-        audioFile = null
+        take?.delete()
+        take = null
     }
 
     private fun chooseCommandMode(value: Boolean) {
@@ -837,6 +895,8 @@ internal class ClipSpeechPage(
             if (busy) {
                 val elapsed = ((now - workStartedAt) / 1000).toInt()
                 if (elapsed != waited) { waited = elapsed; renderClock() }
+                val idle = now - lastProgressAt >= STALL_MS
+                if (idle != stalled) { stalled = idle; refresh() }
             }
             if (!reduceMotion) arc = (arc + 6f) % 360f
             orb.level = smoothed
@@ -862,7 +922,11 @@ internal class ClipSpeechPage(
                 val left = WavSpeechRecorder.MAX_SECONDS - seconds
                 setText(countdown, if (left <= 20) tr("还剩 %d 秒，到时自动停止").format(left) else "")
             }
-            Phase.WORKING -> setText(clock, tr("已等待 %d 秒").format(waited))
+            Phase.WORKING -> setText(clock, when {
+                uploadShare != null -> tr("上传 %d%% · %s / %s").format(((uploadShare ?: 0f) * 100).toInt(), size(uploadSent), size(uploadTotal))
+                streamed.isNotEmpty() -> tr("已识别 %d 字 · %d 秒").format(streamed.length, waited)
+                else -> tr("已等待 %d 秒").format(waited)
+            })
             else -> Unit
         }
     }
@@ -876,7 +940,7 @@ internal class ClipSpeechPage(
             commanding -> "执行匹配的快捷操作（先确认）"
             route == Route.TRANSLATE -> "填入翻译原文"
             insertTarget -> if (autoDeliver) "直接上屏到原输入框" else "预览后上屏到原输入框"
-            else -> "预览后复制或翻译"
+            else -> "预览后上屏到当前输入框"
         }))
 
         // Steps
@@ -888,8 +952,7 @@ internal class ClipSpeechPage(
         val labels = listOf(tr("录音"), tr(if (commanding) "识别" else "转写"), tr(when {
             commanding -> "确认"
             route == Route.TRANSLATE -> "翻译"
-            insertTarget -> "上屏"
-            else -> "编辑"
+            else -> "上屏"
         }))
         for (i in 0..2) {
             val done = i < active
@@ -910,8 +973,14 @@ internal class ClipSpeechPage(
 
         // Orb
         val ready = hasToken == true && !inserting && (!commanding || hasCommands)
-        orb.phase = phase
-        orb.failed = failed
+        orb.look = when {
+            phase == Phase.RECORDING -> SpeechOrb.Look.RECORDING
+            phase == Phase.WORKING || phase == Phase.SAVING -> SpeechOrb.Look.WORKING
+            phase == Phase.DONE || phase == Phase.CONFIRM -> SpeechOrb.Look.DONE
+            failed && (phase == Phase.IDLE || phase == Phase.READY) -> SpeechOrb.Look.FAILED
+            else -> SpeechOrb.Look.MIC
+        }
+        orb.progress = uploadShare.takeIf { phase == Phase.WORKING }
         orb.isEnabled = ready
         orb.tappable = ready && (phase == Phase.IDLE || phase == Phase.RECORDING || phase == Phase.READY || phase == Phase.CONFIRM)
         orb.contentDescription = tr(when (phase) {
@@ -938,7 +1007,7 @@ internal class ClipSpeechPage(
             }
             Phase.RECORDING -> tr("正在聆听…")
             Phase.SAVING -> tr("正在保存录音…")
-            Phase.READY -> tr("录音待转写")
+            Phase.READY -> tr(if (failed) "转写失败" else "录音待转写")
             Phase.WORKING -> work
             Phase.DONE -> tr("转写完成")
             Phase.CONFIRM -> tr("确认执行？")
@@ -951,12 +1020,21 @@ internal class ClipSpeechPage(
                 insertTarget && autoDeliver -> "说完点「完成」，文字会直接上屏"
                 else -> "说完点「完成」，先预览再决定去向"
             })
-            Phase.READY -> tr("点「转写」上传；不满意可重新录音")
+            Phase.READY -> tr(if (failed) "录音已保留，可直接重试；网络不稳时可稍后再试" else "点「转写」上传；不满意可重新录音")
+            Phase.WORKING -> tr(when {
+                tidying -> "整理完成后显示结果；可跳过，直接使用原文"
+                uploadShare != null -> "正在发送录音，进度见上方百分比"
+                else -> "文字会边识别边出现"
+            })
             Phase.DONE -> tr("可编辑后选择去向")
             Phase.CONFIRM -> tr("按 Enter 或点「执行」运行，「重说」重新录音")
             else -> ""
         })
         visible(clock, phase == Phase.RECORDING || phase == Phase.WORKING)
+        val live = if (phase == Phase.WORKING && streamed.isNotEmpty())
+            (if (streamed.length > LIVE_CHARS) "…" + streamed.takeLast(LIVE_CHARS) else streamed) else ""
+        setText(liveText, live)
+        visible(liveText, live.isNotEmpty())
         visible(timeBar, phase == Phase.RECORDING)
         visible(countdown, phase == Phase.RECORDING && countdown.text.isNotEmpty())
         visible(hint, hint.text.isNotEmpty())
@@ -968,6 +1046,11 @@ internal class ClipSpeechPage(
         styleChip(commandChip, tr("指令"), commandMode, enabled = !busy && !finalizing && !inserting)
         val message = when {
             notice.isNotBlank() -> notice
+            phase == Phase.WORKING && stalled && (tidying || take != null) -> tr(when {
+                tidying -> "整理较慢，可点「跳过整理」直接使用原文。"
+                uploadShare != null -> "网络较慢：上传已 %d 秒没有进展。可继续等待，或点「重新发送」。"
+                else -> "服务器响应较慢：已 %d 秒没有新结果。可继续等待，或点「重新发送」。"
+            }).format(((SystemClock.elapsedRealtime() - lastProgressAt) / 1000).toInt())
             commanding && !hasCommands -> tr("还没有可用的快捷操作。先在「快捷键」中添加，再用语音执行。")
             else -> ""
         }
@@ -999,12 +1082,13 @@ internal class ClipSpeechPage(
         val showDraft = dictating && (draft.isNotBlank() || phase == Phase.DONE)
         visible(draftLabel, showDraft)
         visible(draftField, showDraft)
+        visible(privacy, phase == Phase.IDLE || phase == Phase.RECORDING)
         setText(draftLabel, tr("识别结果（可编辑）"))
         draftField.isEnabled = !busy && !finalizing && !recording && !inserting
         val note = when {
             !showDraft || route == Route.TRANSLATE -> ""
-            Build.VERSION.SDK_INT < 33 -> tr("直接上屏需要 Android 13 或更高版本；可复制后手动粘贴，或填入翻译。")
-            !host.canInsert -> tr("打开面板时没有聚焦的输入框；可复制后粘贴，或填入翻译。")
+            Build.VERSION.SDK_INT < 33 -> tr("此系统版本不支持直接上屏，点「上屏」会改为复制。")
+            !host.canInsert -> tr("上屏会写入当前聚焦的输入框；没有输入框时自动复制。")
             else -> ""
         }
         setText(draftNote, note)
@@ -1021,25 +1105,29 @@ internal class ClipSpeechPage(
             insertTarget && autoDeliver -> "完成并上屏"
             else -> "完成并转写"
         })
-        val next: List<Pair<Button, Float>> = when (phase) {
-            Phase.IDLE -> listOf(startButton to 1f)
-            Phase.RECORDING -> listOf(cancelButton to 1f, finishButton to 2f)
-            Phase.SAVING -> listOf(savingButton to 1f)
-            Phase.READY -> listOf(rerecordButton to 1f, transcribeButton to 2f)
-            Phase.WORKING -> listOf(cancelWorkButton to 1f)
-            Phase.CONFIRM -> listOf(retellButton to 1f, dropCommandButton to 1f, runButton to 1.6f)
-            Phase.DONE -> when {
-                route == Route.TRANSLATE -> listOf(rerecordButton to 1f, copyButton to 1f, translateLead to 1.6f)
-                insertTarget -> listOf(rerecordButton to 1f, copyButton to 1f, translateQuiet to 1f, insertButton to 1.4f)
-                else -> listOf(rerecordButton to 1f, copyButton to 1f, translateLead to 1.6f)
+        if (failed) transcribeButton.iconLabel(com.actionmental.R.drawable.ic_panel_retry, tr("重试转写"), transcribeButton.currentTextColor)
+        else { transcribeButton.contentDescription = null; setText(transcribeButton, tr("转写")) }
+        // Secondary actions first; the primary one closes the row, or takes its own row when space is short.
+        val next: List<Button> = when (phase) {
+            Phase.IDLE -> listOf(startButton)
+            Phase.RECORDING -> listOf(cancelButton, finishButton)
+            Phase.SAVING -> listOf(savingButton)
+            Phase.READY -> listOf(rerecordButton, transcribeButton)
+            Phase.WORKING -> when {
+                tidying -> listOf(cancelWorkButton, skipTidyButton)
+                stalled && take != null -> listOf(cancelWorkButton, resendButton)
+                else -> listOf(cancelWorkButton)
             }
+            Phase.CONFIRM -> listOf(retellButton, dropCommandButton, runButton)
+            Phase.DONE -> if (route == Route.TRANSLATE) listOf(rerecordButton, copyButton, translateLead)
+                else listOf(rerecordButton, copyButton, translateQuiet, insertButton)
         }
         if (next != shownActions) {
             shownActions = next
             actions.removeAllViews()
-            next.forEachIndexed { index, (button, weight) ->
+            next.forEach { button ->
                 (button.parent as? ViewGroup)?.removeView(button)
-                actions.addView(button, LinearLayout.LayoutParams(0, -2, weight).apply { if (index > 0) marginStart = dp(8) })
+                actions.addView(button)
             }
         }
         startButton.isEnabled = ready
@@ -1047,8 +1135,24 @@ internal class ClipSpeechPage(
         savingButton.isEnabled = false
         listOf(rerecordButton, copyButton, translateQuiet, translateLead, insertButton, runButton, retellButton, dropCommandButton)
             .forEach { it.isEnabled = !inserting }
-        next.forEach { (button, _) -> button.alpha = if (button.isEnabled) 1f else 0.45f }
+        next.forEach { button -> button.alpha = if (button.isEnabled) 1f else 0.45f }
+
+        val step = when (phase) {
+            Phase.RECORDING -> "完成录音"
+            Phase.READY -> if (failed) "重试转写" else "转写"
+            Phase.WORKING -> if (tidying) "跳过整理" else null
+            Phase.DONE -> if (route == Route.TRANSLATE) "填入翻译" else "上屏并关闭"
+            Phase.CONFIRM -> "执行"
+            else -> null
+        }
+        val keys = listOfNotNull(shortcutCombo, "Enter").joinToString(" / ")
+        val hintText = if (step != null && !inserting) tr("按 %s：%s").format(keys, tr(step)) else ""
+        setText(keyHint, hintText)
+        visible(keyHint, hintText.isNotEmpty())
     }
+
+    private fun size(bytes: Long): String =
+        if (bytes < 1024 * 1024) "%d KB".format((bytes + 1023) / 1024) else "%.1f MB".format(bytes / 1048576f)
 
     // --- Small view helpers ------------------------------------------------------------
 
@@ -1157,131 +1261,8 @@ internal class ClipSpeechPage(
         return holder
     }
 
-    // --- Drawing ---------------------------------------------------------------------
-
-    /**
-     * The microphone itself is the main control. Recording fills it with the accent and shows a square
-     * stop glyph, with a halo that follows the voice; working shows a turning arc; done shows a check.
-     */
-    private inner class OrbView(context: Context) : View(context) {
-        var core = dp(112f)
-        var level = 0f
-        var angle = 0f
-        var phase = Phase.IDLE
-        var failed = false
-        var tappable = false
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; typeface = Typeface.DEFAULT_BOLD }
-        private val oval = RectF()
-        private val mic = context.getDrawable(com.actionmental.R.drawable.ic_speech_microphone)?.mutate()
-
-        init {
-            setOnClickListener { if (tappable) { if (phase == Phase.CONFIRM) runCommand() else advance() } }
-            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
-        }
-
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val size = (core * 1.5f).toInt()
-            setMeasuredDimension(size, size)
-        }
-
-        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-            super.onInitializeAccessibilityNodeInfo(info)
-            info.className = Button::class.java.name
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val cx = width / 2f
-            val cy = height / 2f
-            val radius = core / 2f
-            val room = width / 2f - radius
-            paint.style = Paint.Style.FILL
-            if (phase == Phase.RECORDING) {
-                paint.color = ColorUtils.setAlphaComponent(colors.accent, 0x24)
-                canvas.drawCircle(cx, cy, radius + room * level, paint)
-                paint.color = ColorUtils.setAlphaComponent(colors.accent, 0x38)
-                canvas.drawCircle(cx, cy, radius + room * level * 0.55f, paint)
-            }
-            if (phase == Phase.WORKING || phase == Phase.SAVING) {
-                val stroke = dp(4f)
-                val ring = radius + stroke * 2
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = stroke
-                paint.strokeCap = Paint.Cap.ROUND
-                paint.color = colors.line
-                canvas.drawCircle(cx, cy, ring, paint)
-                paint.color = colors.accent
-                oval.set(cx - ring, cy - ring, cx + ring, cy + ring)
-                // Reduced motion: a still, nearly closed arc still reads as "in progress".
-                if (reduceMotion) canvas.drawArc(oval, -90f, 300f, false, paint)
-                else canvas.drawArc(oval, angle - 90f, 100f, false, paint)
-            }
-            val filled = phase == Phase.RECORDING
-            paint.style = Paint.Style.FILL
-            paint.color = if (filled) colors.accent else colors.surface
-            canvas.drawCircle(cx, cy, radius, paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(2f)
-            paint.color = if (filled) colors.accent else if (isEnabled) colors.accentInk else colors.line
-            canvas.drawCircle(cx, cy, radius - dp(1f), paint)
-            paint.style = Paint.Style.FILL
-            when {
-                filled -> {
-                    val half = core * 0.13f
-                    paint.color = onAccent
-                    oval.set(cx - half, cy - half, cx + half, cy + half)
-                    canvas.drawRoundRect(oval, dp(6f), dp(6f), paint)
-                }
-                phase == Phase.DONE || phase == Phase.CONFIRM -> glyph(canvas, "✓", colors.ink, cx, cy)
-                failed && phase == Phase.IDLE || failed && phase == Phase.READY -> glyph(canvas, "!", colors.error, cx, cy)
-                mic != null -> {
-                    val half = (core * 0.2f).toInt()
-                    mic.setTint(if (isEnabled) colors.ink else colors.muted)
-                    mic.setBounds((cx - half).toInt(), (cy - half).toInt(), (cx + half).toInt(), (cy + half).toInt())
-                    mic.draw(canvas)
-                }
-            }
-        }
-
-        private fun glyph(canvas: Canvas, value: String, color: Int, cx: Float, cy: Float) {
-            text.color = color
-            text.textSize = core * 0.36f
-            canvas.drawText(value, cx, cy - (text.descent() + text.ascent()) / 2, text)
-        }
-    }
-
-    /** A rolling level history; a flat line at rest reads as "not listening". */
-    private inner class WaveView(context: Context) : View(context) {
-        private val values = FloatArray(32)
-        private var head = 0
-        var active = false
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rect = RectF()
-
-        init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
-
-        fun push(value: Float) {
-            values[head % values.size] = value
-            head++
-        }
-
-        fun clear() {
-            values.fill(0f)
-            head = 0
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val gap = dp(3f)
-            val bar = (width - gap * (values.size - 1)) / values.size
-            val min = dp(3f)
-            paint.color = if (active) colors.accent else colors.line
-            for (i in values.indices) {
-                val value = if (active) values[(head + i) % values.size] else 0f
-                val h = (height * value).coerceAtLeast(min)
-                val x = i * (bar + gap)
-                rect.set(x, (height - h) / 2, x + bar, (height + h) / 2)
-                canvas.drawRoundRect(rect, bar / 2, bar / 2, paint)
-            }
-        }
+    private companion object {
+        const val STALL_MS = 10_000L
+        const val LIVE_CHARS = 90
     }
 }

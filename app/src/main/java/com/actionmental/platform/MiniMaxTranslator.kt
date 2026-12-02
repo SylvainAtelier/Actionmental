@@ -210,11 +210,16 @@ class MiniMaxTranslator internal constructor(
         })
         private val json = Json { ignoreUnknownKeys = true }
 
+        /** M3.1-Flash rejects disabled thinking (error 2013); thinking tokens count toward max_tokens. */
+        internal fun requiresThinking(model: String): Boolean = model.startsWith("MiniMax-M3.1-Flash", ignoreCase = true)
+
         internal fun requestBody(request: TranslationRequest): String = buildJsonObject {
+            val thinking = requiresThinking(request.model)
             put("model", request.model)
-            put("max_tokens", 8192)
+            put("max_tokens", if (thinking) 24_576 else 8192)
             put("stream", false)
-            putJsonObject("thinking") { put("type", "disabled") }
+            putJsonObject("thinking") { put("type", if (thinking) "adaptive" else "disabled") }
+            if (thinking) putJsonObject("output_config") { put("effort", "low") }
             put("system", request.prompt)
             putJsonArray("messages") {
                 addJsonObject { put("role", "user"); put("content", request.source) }

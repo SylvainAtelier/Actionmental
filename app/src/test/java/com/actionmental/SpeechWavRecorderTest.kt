@@ -27,6 +27,11 @@ class SpeechWavRecorderTest {
         assertEquals(32_000, bytes.getInt(40))
     }
 
+    @Test fun adtsHeaderDescribesMono16KhzAacLcFrame() {
+        val header = WavSpeechRecorder.adtsHeader(200).map { it.toInt() and 0xFF }
+        assertEquals(listOf(0xFF, 0xF1, 0x60, 0x40, 0x19, 0xFF, 0xFC), header)
+    }
+
     @Test fun maxDurationIsBoundedTo120SecondsAndUnderFourMegabytes() {
         assertEquals(120, WavSpeechRecorder.MAX_SECONDS)
         assertEquals(3_840_000, WavSpeechRecorder.MAX_DATA_BYTES)

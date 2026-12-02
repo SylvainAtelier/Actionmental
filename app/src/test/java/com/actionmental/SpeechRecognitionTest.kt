@@ -31,13 +31,14 @@ class SpeechRecognitionTest {
         assertEquals("https://api.minimax.cn/v1/speech_to_text", MiniMaxSpeechRecognizer.ENDPOINT)
         assertEquals("POST", connection.requestMethod)
         assertEquals("Bearer secret-token", connection.getRequestProperty("Authorization"))
-        assertEquals("application/json", connection.getRequestProperty("Accept"))
+        assertEquals("text/event-stream, application/json", connection.getRequestProperty("Accept"))
         val type = connection.getRequestProperty("Content-Type")
         assertTrue(type.startsWith("multipart/form-data; boundary="))
         val boundary = type.substringAfter("boundary=")
         val body = connection.output.toString("UTF-8")
         assertTrue(body.contains("name=\"model\"\r\n\r\nasr-1.0\r\n"))
         assertTrue(body.contains("name=\"response_format\"\r\n\r\njson\r\n"))
+        assertTrue(body.contains("name=\"stream\"\r\n\r\ntrue\r\n"))
         assertTrue(body.contains("name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav"))
         assertTrue(body.contains("RIFF-test-audio"))
         assertTrue(body.endsWith("\r\n--$boundary--\r\n"))
@@ -112,6 +113,29 @@ class SpeechRecognitionTest {
         }
     }
 
+    @Test fun streamedDeltasJoinUntilFinishAndCutStreamFails() {
+        val partials = mutableListOf<String>()
+        val stream = "data: {\"index\":0,\"delta\":\"你\",\"finish\":false}\n\n" +
+            "data: {\"index\":1,\"delta\":\"好\",\"finish\":false}\n\n" +
+            "data: {\"index\":2,\"delta\":\"\",\"finish\":true,\"duration\":1.2}\n\n"
+        assertEquals("你好", MiniMaxSpeechRecognizer.readTranscript(stream.byteInputStream(), onText = { partials += it }))
+        assertEquals(listOf("你", "你好"), partials)
+        expectFailure(SpeechRecognitionFailure.NETWORK) {
+            MiniMaxSpeechRecognizer.readTranscript("data: {\"index\":0,\"delta\":\"你\",\"finish\":false}\n".byteInputStream())
+        }
+    }
+
+    @Test fun unsentRequestRetriesOnceAndRejectedFormatFallsBack() = runBlocking {
+        val connections = ArrayDeque(listOf(FakeConnection(connectFailure = java.net.ConnectException()), FakeConnection()))
+        assertEquals("你好", MiniMaxSpeechRecognizer({ "k".toCharArray() }, {}, {}, { true }, { connections.removeFirst() }).transcribe(audio()))
+        val rejected = FakeConnection(status = 400)
+        val accepted = FakeConnection()
+        val queue = ArrayDeque(listOf(rejected, accepted))
+        assertEquals("你好", MiniMaxSpeechRecognizer({ "k".toCharArray() }, {}, {}, { true }, { queue.removeFirst() })
+            .transcribe(audio(), fallback = audio()))
+        assertTrue(rejected.disconnected)
+    }
+
     @Test fun httpErrorsAndRedirectsNeverReadOrExposeResponse() = runBlocking {
         val statuses = mapOf(401 to SpeechRecognitionFailure.AUTH, 402 to SpeechRecognitionFailure.INSUFFICIENT_BALANCE,
             403 to SpeechRecognitionFailure.AUTH, 429 to SpeechRecognitionFailure.RATE_LIMIT, 413 to SpeechRecognitionFailure.FILE_TOO_LARGE,
@@ -184,6 +208,7 @@ class SpeechRecognitionTest {
         private val status: Int = 200,
         private val block: Boolean = false,
         private val failure: IOException? = null,
+        private val connectFailure: IOException? = null,
     ) : HttpURLConnection(URL(MiniMaxSpeechRecognizer.ENDPOINT)) {
         val output = ByteArrayOutputStream()
         val started = CountDownLatch(1)
@@ -193,7 +218,7 @@ class SpeechRecognitionTest {
         override fun disconnect() { disconnected = true; released.countDown() }
         override fun usingProxy() = false
         override fun connect() = Unit
-        override fun getOutputStream() = output
+        override fun getOutputStream(): ByteArrayOutputStream { connectFailure?.let { throw it }; return output }
         override fun getResponseCode(): Int {
             started.countDown()
             if (block) released.await(3, TimeUnit.SECONDS)

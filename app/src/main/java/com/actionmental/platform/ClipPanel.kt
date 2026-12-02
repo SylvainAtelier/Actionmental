@@ -148,6 +148,8 @@ class ClipPanel(
     private val speech: SpeechServices? = null,
     /** A field was focused when the panel opened and the system can write into it. */
     private val canInsertText: () -> Boolean = { false },
+    /** No captured field: write into whatever has input focus now, or copy and say so. */
+    private val onInsertFocused: suspend (String) -> Unit = {},
 ) {
     /** 一格快捷操作。[glyph] 是图标中央那一个字，[combo] 是触发它的组合键写法。 */
     data class QuickAction(val id: String, val name: String, val glyph: String, val combo: String)
@@ -1202,7 +1204,11 @@ class ClipPanel(
             ClipTranslatePage.ButtonStyle.TEXT -> Tone.TEXT
             ClipTranslatePage.ButtonStyle.OUTLINE -> Tone.OUTLINE
             ClipTranslatePage.ButtonStyle.PRIMARY -> Tone.PRIMARY
-        }, click)
+        }, click).apply {
+            singleLineLabel()
+            val side = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 14f, resources.displayMetrics).toInt()
+            setPadding(side, paddingTop, side, paddingBottom)
+        }
     }
 
     /**
@@ -1223,7 +1229,7 @@ class ClipPanel(
                 object : ClipSpeechPage.Host {
                     override val canInsert get() = insertable
                     override fun back() = leaveSpeech()
-                    override fun insert(text: String) { self?.let { insertSpeech(it, text) } }
+                    override fun insert(text: String) { self?.let { insertSpeech(it, text, strict = insertable) } }
                     override fun toTranslation(text: String) = speechToTranslation(text)
                     override fun copy(text: String) = copySpeech(text)
                     override fun runCommand(command: SpeechCommand) {
@@ -1314,7 +1320,7 @@ class ClipPanel(
     }
 
     /** Step aside exactly as translation insertion does, so the original field takes focus back. */
-    private fun insertSpeech(page: ClipSpeechPage, text: String) {
+    private fun insertSpeech(page: ClipSpeechPage, text: String, strict: Boolean) {
         val host = root ?: return
         val lp = params ?: return
         if (page.inserting || speechPage !== page) return
@@ -1324,7 +1330,7 @@ class ClipPanel(
         host.postDelayed({
             if (root !== host || speechPage !== page) return@postDelayed
             scope.launch {
-                val success = try { onInsertTranslation(text) }
+                val success = try { if (strict) onInsertTranslation(text) else { onInsertFocused(text); true } }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) { onError("Insert transcript", error); false }
                 main.post {
