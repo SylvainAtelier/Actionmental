@@ -43,7 +43,20 @@ class SmbConnection private constructor(
         private const val PROBE_TIMEOUT_MS = 6_000
 
         fun open(config: SyncConfig, password: CharArray): SmbConnection {
-            probe(config.host, config.port)
+            val (client, session) = connect(config.host, config.port, config.username, password)
+            try {
+                val share = session.connectShare(config.share) as? DiskShare
+                    ?: throw IOException("「" + config.share + "」不是文件共享")
+                return SmbConnection(client, session, share)
+            } catch (e: Throwable) {
+                runCatching { client.close() }
+                throw e
+            }
+        }
+
+        /** 只认证、不进共享：浏览共享列表也要用它。失败时自己收拾掉客户端。 */
+        internal fun connect(host: String, port: Int, username: String, password: CharArray): Pair<SMBClient, Session> {
+            probe(host, port)
 
             val smb = SmbConfig.builder()
                 .withSecurityProvider(BCSecurityProvider())
@@ -53,11 +66,8 @@ class SmbConnection private constructor(
                 .build()
             val client = SMBClient(smb)
             try {
-                val connection = client.connect(config.host, config.port)
-                val session = connection.authenticate(authContext(config.username, password))
-                val share = session.connectShare(config.share) as? DiskShare
-                    ?: throw IOException("「" + config.share + "」不是文件共享")
-                return SmbConnection(client, session, share)
+                val session = client.connect(host, port).authenticate(authContext(username, password))
+                return client to session
             } catch (e: Throwable) {
                 runCatching { client.close() }
                 throw e

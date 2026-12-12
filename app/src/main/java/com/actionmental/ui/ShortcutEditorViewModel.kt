@@ -73,8 +73,24 @@ class ShortcutEditorViewModel(application: Application) : AndroidViewModel(appli
     }
     fun syncHasPassword(key: String): Boolean = graph.syncBackend.hasPassword(key)
     fun saveSyncPassword(key: String, password: String) = graph.syncBackend.savePassword(key, password)
-    suspend fun testSync(config: com.actionmental.core.sync.SyncConfig, password: String): Result<String> =
-        graph.syncBackend.test(config, password)
+    fun discoverNas() = graph.syncBackend.discover()
+    suspend fun openNas(host: String, username: String, password: String, key: String) =
+        runCatching { graph.syncBackend.openBrowser(host, username, password, key) }
+
+    suspend fun nasShares(browser: com.actionmental.platform.sync.NasBrowser) = nas { browser.shares() }
+    suspend fun nasFolders(browser: com.actionmental.platform.sync.NasBrowser, share: String, path: String) =
+        nas { browser.folders(share, path) }
+    suspend fun nasMkdir(browser: com.actionmental.platform.sync.NasBrowser, share: String, path: String) =
+        nas { browser.mkdir(share, path) }
+
+    private suspend fun <T> nas(block: () -> T): Result<T> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        runCatching(block).recoverCatching { throw IllegalStateException(com.actionmental.platform.sync.SmbConnection.describe(it), it) }
+    }
+
+    /** 关连接要走网络，不能放在组合退出的主线程上。 */
+    fun closeNas(browser: com.actionmental.platform.sync.NasBrowser) {
+        viewModelScope.launch(Dispatchers.IO) { browser.close() }
+    }
 
     /** ADB 网络调试的前提。编辑页每次回到前台都重读一遍：用户可能刚去开发者选项里开了无线调试。 */
     fun adbRootAvailable(): Boolean = graph.adbTcpip.rootAvailable()

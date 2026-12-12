@@ -23,6 +23,7 @@ import com.actionmental.core.sync.SyncReport
 import com.actionmental.core.sync.SyncSummary
 import com.actionmental.service.SyncCancelReceiver
 import com.actionmental.service.SyncService
+import com.hierynomus.mserref.NtStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -124,23 +125,31 @@ class SyncBackend(
         engine?.cancel()
     }
 
-    /** 测试连接：用户填完表单后点一下，不用等到快捷键按下才发现密码写错了。 */
-    suspend fun test(config: SyncConfig, typedPassword: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+    fun discover() = NasDiscovery(context).discover()
+
+    /**
+     * 配置表单浏览 NAS 用：输入了密码就用输入的，否则用这个动作已保存的密码。
+     * 失败时异常信息已翻成能照着改的一句话。
+     */
+    suspend fun openBrowser(host: String, username: String, typedPassword: String, key: String): NasBrowser =
+        withContext(Dispatchers.IO) {
             val password = typedPassword.takeIf { it.isNotEmpty() }?.toCharArray()
-                ?: credentials.load(config.key)
-                ?: if (config.username.isBlank()) CharArray(0) else throw IllegalStateException("还没有保存密码")
-            SmbConnection.open(config, password).use { conn ->
-                val side = SmbSide(conn.share, config.remoteRoot)
-                val note = if (side.exists("")) {
-                    translate("已连接 · 共享目录里有 " + side.list("").size + " 个条目")
-                } else {
-                    translate("已连接 · 目录还不存在，同步时会自动创建")
-                }
-                note
+                ?: credentials.load(key)
+                ?: if (username.isBlank()) CharArray(0) else throw IllegalStateException(translate("请输入密码"))
+            try {
+                NasBrowser.open(host, SMB_PORT, username, password)
+            } catch (e: Throwable) {
+                val status = (e as? com.hierynomus.mssmb2.SMBApiException)?.status
+                val guestRefused = username.isBlank() &&
+                    (status == NtStatus.STATUS_LOGON_FAILURE || status == NtStatus.STATUS_ACCESS_DENIED)
+                throw IllegalStateException(
+                    if (guestRefused) translate("这台 NAS 不允许访客 · 请填写账户") else SmbConnection.describe(e),
+                    e,
+                )
+            } finally {
+                password.fill('\u0000')
             }
-        }.recoverCatching { throw IllegalStateException(SmbConnection.describe(it), it) }
-    }
+        }
 
     private fun promote() {
         try {
@@ -312,6 +321,7 @@ class SyncBackend(
 
     companion object {
         const val PROGRESS_ID = 4301
+        private const val SMB_PORT = 445
         private const val RESULT_BASE = 12000
         private const val CHANNEL_PROGRESS = "sync_progress"
         private const val CHANNEL_RESULT = "sync_result"

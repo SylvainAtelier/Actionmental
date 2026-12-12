@@ -892,6 +892,7 @@ internal fun LabeledField(
     value: String,
     placeholder: String,
     secret: Boolean = false,
+    keyboard: androidx.compose.ui.text.input.KeyboardType = androidx.compose.ui.text.input.KeyboardType.Text,
     onValueChange: (String) -> Unit,
 ) {
     val c = amColors
@@ -907,7 +908,7 @@ internal fun LabeledField(
             else androidx.compose.ui.text.input.VisualTransformation.None,
             keyboardOptions = if (secret) androidx.compose.foundation.text.KeyboardOptions(
                 keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
-            ) else androidx.compose.foundation.text.KeyboardOptions.Default,
+            ) else androidx.compose.foundation.text.KeyboardOptions(keyboardType = keyboard),
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(AmShape.key + 2.dp),
         )
