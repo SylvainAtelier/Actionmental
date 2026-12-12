@@ -66,9 +66,23 @@ class TriggerHud(
     private lateinit var checkView: TextView
     private lateinit var metaView: TextView
     private lateinit var outputView: TextView
+    private lateinit var bar: ProgressBar
+    private lateinit var detailView: TextView
+    private lateinit var fileView: TextView
 
     fun show(feedback: TriggerFeedback) {
         main.post { runCatching { render(feedback) } }
+    }
+
+    /**
+     * 刷新进行中的那一张（同步进度）：只在屏幕上正是同名的进行中卡片时才换，
+     * 用户期间又按了别的快捷键、提示已经换走，就不把它抢回来。计时不重来。
+     */
+    fun update(feedback: TriggerFeedback) {
+        main.post {
+            val shown = current ?: return@post
+            if (shown.pending && shown.title == feedback.title) runCatching { render(feedback) }
+        }
     }
 
     private fun render(feedback: TriggerFeedback) {
@@ -93,17 +107,29 @@ class TriggerHud(
         outputView.text = feedback.output.orEmpty()
         outputView.visibility = if (feedback.output != null) View.VISIBLE else View.GONE
         outputView.setTextColor(if (feedback.failed) INK_ERR else INK)
-        // 计时只在屏幕上跳，不进读屏：每 100ms 播报一次秒数谁都受不了
-        view.contentDescription = listOfNotNull(feedback.title, feedback.value, feedback.meta, feedback.output)
-            .filter { it.isNotEmpty() }
-            .joinToString(" ")
-        layout(service, view, card = feedback.output != null)
+        val live = feedback.pending && feedback.detail != null
+        bar.visibility = if (live) View.VISIBLE else View.GONE
+        bar.isIndeterminate = feedback.progress == null
+        if (feedback.progress != null) bar.setProgress((feedback.progress * BAR_MAX).toInt(), true)
+        detailView.text = feedback.detail.orEmpty()
+        detailView.visibility = if (feedback.detail != null) View.VISIBLE else View.GONE
+        fileView.text = feedback.file.orEmpty()
+        fileView.visibility = if (feedback.file != null) View.VISIBLE else View.GONE
+        // 同一张进行中的卡片原地刷新：计时接着走，读屏也不每秒重念一遍
+        val continuing = feedback.pending && current?.pending == true && current?.title == feedback.title
+        if (!continuing) {
+            // 计时只在屏幕上跳，不进读屏：每 100ms 播报一次秒数谁都受不了
+            view.contentDescription = listOfNotNull(feedback.title, feedback.value, feedback.meta, feedback.detail, feedback.output)
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+        }
+        layout(service, view, card = feedback.output != null || feedback.detail != null)
 
         main.removeCallbacks(hideRunnable)
         main.removeCallbacks(tickRunnable)
         current = feedback
         if (feedback.pending) {
-            pendingSince = SystemClock.elapsedRealtime()
+            if (!continuing) pendingSince = SystemClock.elapsedRealtime()
             tickRunnable.run()
         }
         view.animate().cancel()
@@ -292,8 +318,46 @@ class TriggerHud(
             ).apply { topMargin = gap }
             visibility = View.GONE
         }
+        // 进度条细而圆：它是辅助，数字在下面那行
+        bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = BAR_MAX
+            progressTintList = ColorStateList.valueOf(INK)
+            indeterminateTintList = ColorStateList.valueOf(INK)
+            progressBackgroundTintList = ColorStateList.valueOf(TRACK)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(context, 4f).toInt(),
+            ).apply { topMargin = gap }
+            visibility = View.GONE
+        }
+        detailView = TextView(context).apply {
+            setTextColor(INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            // 数字等宽：每秒刷新时宽度不抖
+            fontFeatureSettings = "tnum"
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = gap }
+            visibility = View.GONE
+        }
+        // 路径长的是前面的目录，有用的是末尾的文件名：从中间省略
+        fileView = TextView(context).apply {
+            setTextColor(INK_MID)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(context, 2f).toInt() }
+            visibility = View.GONE
+        }
         // 读屏只念根节点上拼好的那一句；子视图各自再念一遍就重复了，计时还会每 100ms 报一次
-        listOf(spinner, titleView, valueView, checkView, metaView, outputView).forEach {
+        listOf(spinner, titleView, valueView, checkView, metaView, outputView, bar, detailView, fileView).forEach {
             it.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
 
@@ -315,6 +379,9 @@ class TriggerHud(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ),
             )
+            addView(bar)
+            addView(detailView)
+            addView(fileView)
             addView(outputView)
             alpha = 0f
             visibility = View.INVISIBLE
@@ -375,6 +442,9 @@ class TriggerHud(
 
         /** 失败输出用的暖色：比正文淡一档，又不至于红得刺眼。 */
         val INK_ERR = Color.parseColor("#F1C9BC")
+
+        const val BAR_MAX = 1000
+        val TRACK = Color.parseColor("#3A3832")
 
         /** 输出块底色：在卡片上再压暗一层，像一小块终端。 */
         val WELL = Color.parseColor("#40000000")

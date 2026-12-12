@@ -73,6 +73,17 @@ class ShortcutEditorViewModel(application: Application) : AndroidViewModel(appli
     }
     fun syncHasPassword(key: String): Boolean = graph.syncBackend.hasPassword(key)
     fun saveSyncPassword(key: String, password: String) = graph.syncBackend.savePassword(key, password)
+    val syncRunning get() = graph.syncBackend.state
+    val syncLast get() = graph.syncBackend.last
+
+    /** 配置页里的「立即同步」：先存下新输入的密码，再走和快捷键同一条启动路径。 */
+    fun syncNow(config: com.actionmental.core.sync.SyncConfig, password: String): com.actionmental.core.action.ActionResult {
+        if (password.isNotEmpty()) graph.syncBackend.savePassword(config.key, password)
+        return graph.syncBackend.start(config)
+    }
+
+    fun cancelSync() = graph.syncBackend.cancel()
+
     fun discoverNas() = graph.syncBackend.discover()
     suspend fun openNas(host: String, username: String, password: String, key: String) =
         runCatching { graph.syncBackend.openBrowser(host, username, password, key) }

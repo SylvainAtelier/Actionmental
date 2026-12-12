@@ -1,6 +1,7 @@
 package com.actionmental.core.action
 
 import com.actionmental.core.sync.SyncConfig
+import com.actionmental.core.sync.SyncProgress
 import com.actionmental.core.sync.SyncReport
 import com.actionmental.core.sync.SyncSummary
 
@@ -28,6 +29,11 @@ data class TriggerFeedback(
     val pending: Boolean = false,
     val meta: String? = null,
     val output: String? = null,
+    /** 0–1 画进度条；null 不画。 */
+    val progress: Float? = null,
+    /** 进行中的明细（个数、数据量、速度）与正在处理的文件，各占一行。 */
+    val detail: String? = null,
+    val file: String? = null,
     /** 停留时间到了不淡出，而是换成这一条。 */
     val then: TriggerFeedback? = null,
 ) {
@@ -101,6 +107,28 @@ data class TriggerFeedback(
             )
         }
 
+        /**
+         * 同步进行中的那一张：标题右边是百分比，下面是进度条、明细和正在传的文件。
+         * 后台每秒推一次新值，同一枚卡片原地刷新（见 TriggerHud.update），不重新计时。
+         */
+        fun syncing(
+            config: SyncConfig,
+            progress: SyncProgress,
+            bytesPerSecond: Long,
+            translate: (String) -> String,
+        ): TriggerFeedback {
+            val fraction = progress.fraction
+            return TriggerFeedback(
+                title = config.displayName,
+                value = fraction?.let(SyncSummary::percent),
+                pending = true,
+                progress = fraction,
+                detail = SyncSummary.progress(progress, bytesPerSecond, translate),
+                file = progress.current.ifEmpty { null },
+                then = TriggerFeedback(config.displayName, value = translate("仍在同步 · 进度见通知")),
+            )
+        }
+
         /** 计时的写法：10 秒内看得出零点几秒，再往后只数整秒，一分钟以上带分。 */
         fun seconds(ms: Long): String = when {
             ms < 10_000 -> "%.1fs".format(java.util.Locale.ROOT, ms / 1000.0)
@@ -114,6 +142,7 @@ data class TriggerFeedback(
          */
         fun starting(action: Action, translate: (String) -> String): TriggerFeedback? = when (action) {
             is Action.AdbTcpip -> TriggerFeedback(translate(action.label), pending = true)
+            is Action.FolderSync -> syncing(action.config, SyncProgress(), 0, translate)
             else -> null
         }
 
@@ -156,16 +185,9 @@ data class TriggerFeedback(
                         failed = true,
                     )
                 }
-                // 同步在后台跑：按下去先转圈，结果回来原地换成结果卡
+                // 同步在后台跑：按下去就是一张进度卡，后台推进度原地刷新，结束换成结果卡
                 is Action.FolderSync -> when (result) {
-                    is ActionResult.Ok -> TriggerFeedback(
-                        action.config.displayName,
-                        pending = true,
-                        then = TriggerFeedback(
-                            action.config.displayName,
-                            value = translate("仍在同步 · 进度见通知"),
-                        ),
-                    )
+                    is ActionResult.Ok -> syncing(action.config, SyncProgress(), 0, translate)
                     is ActionResult.Failed -> TriggerFeedback(
                         action.config.displayName,
                         value = translate(result.reason.message),

@@ -71,6 +71,9 @@ class SyncEngine(
     private val bytes = AtomicLong()
     private val failures = java.util.Collections.synchronizedList(ArrayList<SyncFailure>())
     private val failedStreak = AtomicInteger()
+    private val planned = AtomicInteger()
+    private val plannedBytes = AtomicLong()
+    @Volatile private var walking = true
 
     // --- 基线 ----------------------------------------------------------------
     /** 本次**确认过**的路径。走完整棵树才能直接当作新基线，见 [finish]。 */
@@ -96,8 +99,10 @@ class SyncEngine(
                     walk("", hasL = true, hasR = true, out = tasks)
                     walked = true
                 } finally {
+                    walking = false
                     tasks.close()
                 }
+                emit("", force = true)
             }
             if (abortReason == null && !cancelled.get()) prune()
         } catch (e: Abort) {
@@ -245,7 +250,18 @@ class SyncEngine(
                     conflicts.incrementAndGet()
                     baseline[path]?.let { fresh[path] = it }
                 }
-                else -> out.send(Task(path, decision, le?.meta, re?.meta))
+                else -> {
+                    planned.incrementAndGet()
+                    plannedBytes.addAndGet(
+                        when (decision.act) {
+                            SyncAct.UPLOAD -> le?.size ?: 0
+                            SyncAct.DOWNLOAD -> re?.size ?: 0
+                            SyncAct.KEEP_BOTH -> (le?.size ?: 0) + (re?.size ?: 0)
+                            else -> 0
+                        }
+                    )
+                    out.send(Task(path, decision, le?.meta, re?.meta))
+                }
             }
         }
     }
@@ -441,6 +457,13 @@ class SyncEngine(
                 scanned = scanned.get(),
                 current = current,
                 phase = SyncProgress.Phase.RUNNING,
+                uploaded = uploaded.get(),
+                downloaded = downloaded.get(),
+                deleted = deletedLocal.get() + deletedRemote.get(),
+                failed = failures.size,
+                planned = planned.get(),
+                plannedBytes = plannedBytes.get(),
+                scanning = walking,
             )
         )
     }

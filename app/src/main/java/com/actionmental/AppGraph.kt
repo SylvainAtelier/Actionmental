@@ -1231,6 +1231,15 @@ class AppGraph private constructor(context: Context) {
         )
         notifier.ensureChannel()
         syncBackend.onFinished = ::onSyncFinished
+        // 同步进度推给顶部那张进度卡：引擎每 0.4s 报一次，这里每秒取最新的一份就够看清
+        scope.launch {
+            syncBackend.state.collect { running ->
+                if (running != null && settingsRepository.settings.value.triggerHud) {
+                    triggerHud.update(TriggerFeedback.syncing(running.config, running.progress, running.bytesPerSecond, ::translate))
+                    delay(SYNC_HUD_INTERVAL_MS)
+                }
+            }
+        }
         // 应用清单刻意不在这里预热。这个进程多数时候是被开机广播、无障碍绑定
         // 或者上一次被杀之后的重启拉起来的 —— 那些时刻根本没有界面，
         // 而 queryIntentActivities 要把几百个包连同 disabled 的一起取回来，
@@ -2219,6 +2228,7 @@ class AppGraph private constructor(context: Context) {
     companion object {
         /** 面板关上后等多久再执行快捷操作：让焦点先回到原应用，发出的按键才落得到它身上。 */
         private const val QUICK_RUN_DELAY_MS = 150L
+        private const val SYNC_HUD_INTERVAL_MS = 1_000L
         /** Keeps the numbered list inside the request prompt limit. */
         private const val MAX_VOICE_COMMANDS = 40
 

@@ -123,13 +123,37 @@ data class SyncReport(
     val succeeded: Boolean get() = aborted == null && !cancelled && failures.isEmpty()
 }
 
-/** 进度快照。总数在边走边列的过程中是未知的，所以只报「已经做了多少」。 */
+/**
+ * 进度快照。比对与传输同时进行：[scanning] 期间 [planned] 还在涨，
+ * 比对走完后它就是总数，[fraction] 才给得出确定的比例。
+ */
 data class SyncProgress(
     val done: Int = 0,
     val bytes: Long = 0,
     val scanned: Int = 0,
     val current: String = "",
     val phase: Phase = Phase.CONNECTING,
+    val uploaded: Int = 0,
+    val downloaded: Int = 0,
+    val deleted: Int = 0,
+    val failed: Int = 0,
+    /** 已决定要做的文件任务数与要传的字节数。 */
+    val planned: Int = 0,
+    val plannedBytes: Long = 0,
+    val scanning: Boolean = true,
 ) {
     enum class Phase { CONNECTING, RUNNING, FINISHING }
+
+    /** 0–1；还在比对或无事可做时为 null。按字节算，没有要传的字节（只删）时按个数算。 */
+    val fraction: Float?
+        get() {
+            if (phase == Phase.CONNECTING || scanning) return null
+            val ratio = when {
+                plannedBytes > 0 -> bytes.toDouble() / plannedBytes
+                planned > 0 -> (done + failed).toDouble() / planned
+                else -> return null
+            }
+            // 重试会重传，字节数可能超出计划；真正的 100% 由结束那一刻给
+            return ratio.coerceIn(0.0, 0.99).toFloat()
+        }
 }

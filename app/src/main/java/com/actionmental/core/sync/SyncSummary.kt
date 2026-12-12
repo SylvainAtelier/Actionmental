@@ -46,6 +46,35 @@ object SyncSummary {
         return if (rest > 0) shown + "\n… " + t("另有") + " " + rest + " " + t("条") else shown
     }
 
+    /**
+     * 进行中的一行明细：比对时报检查了多少，传输时报「几个 / 共几个 · 多少 / 共多少」，
+     * 有速度就带上速度，比对走完才给剩余时间（之前总量还在涨，估出来的数没有意义）。
+     */
+    fun progress(p: SyncProgress, bytesPerSecond: Long, t: (String) -> String): String {
+        if (p.phase == SyncProgress.Phase.CONNECTING) return t("正在连接 NAS…")
+        if (p.planned == 0) {
+            return if (p.scanning) t("正在比对") + " · " + t("已检查") + " " + p.scanned + " " + t("个文件")
+            else t("没有需要同步的文件")
+        }
+        val files = (p.done + p.failed).toString() + " / " + p.planned + (if (p.scanning) "+" else "") + " " + t("个文件")
+        val data = if (p.plannedBytes > 0) size(p.bytes.coerceAtMost(p.plannedBytes)) + " / " + size(p.plannedBytes) else null
+        val speed = bytesPerSecond.takeIf { it > 0 && p.plannedBytes > 0 }?.let { size(it) + "/s" }
+        val eta = if (!p.scanning && bytesPerSecond > 0 && p.plannedBytes > p.bytes) {
+            t("剩余") + " " + seconds((p.plannedBytes - p.bytes) * 1000 / bytesPerSecond)
+        } else null
+        return listOfNotNull(files, data, speed, eta).joinToString(" · ")
+    }
+
+    /** 已完成部分的分项：上传 3 · 下载 1 · 失败 1，没有就空。 */
+    fun breakdown(p: SyncProgress, t: (String) -> String): String = buildList {
+        if (p.uploaded > 0) add(t("上传") + " " + p.uploaded)
+        if (p.downloaded > 0) add(t("下载") + " " + p.downloaded)
+        if (p.deleted > 0) add(t("删除") + " " + p.deleted)
+        if (p.failed > 0) add(t("失败") + " " + p.failed)
+    }.joinToString(" · ")
+
+    fun percent(fraction: Float): String = (fraction * 100).toInt().toString() + "%"
+
     fun size(bytes: Long): String = when {
         bytes < 1024 -> "$bytes B"
         bytes < 1024 * 1024 -> String.format(Locale.ROOT, "%.0f KB", bytes / 1024.0)

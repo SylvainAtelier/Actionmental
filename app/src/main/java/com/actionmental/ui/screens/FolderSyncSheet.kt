@@ -1,6 +1,23 @@
 package com.actionmental.ui.screens
 
 import android.os.Environment
+import android.text.format.DateUtils
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.text.style.TextOverflow
+import com.actionmental.core.action.ActionResult
+import com.actionmental.core.sync.SyncProgress
+import com.actionmental.core.sync.SyncSummary
+import com.actionmental.ui.i18n.AppTranslations
+import com.actionmental.ui.i18n.appLanguage
+import kotlinx.coroutines.delay
 import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -195,7 +212,17 @@ fun FolderSyncSheet(
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val wide = maxWidth >= 520.dp
+            val runnable = build().complete && !needsPassword && storageOk
+            // 已有的同步把状态放最上面：打开它多半是想看上次结果或再跑一次；新建的等填完再出现在末尾
+            val statusOnTop = initial?.complete == true
+            val status = @Composable {
+                SyncStatusCard(vm, key, wide, enabled = runnable) { vm.syncNow(build(), password) }
+            }
             Column {
+                if (statusOnTop) {
+                    status()
+                    Spacer(Modifier.height(AmSpace.s4))
+                }
                 // --- ① NAS ---------------------------------------------------------
                 StepHeader(1, "NAS 目录", done = stage == NasStage.SUMMARY || (stage == NasStage.BROWSE && share.isNotBlank()))
                 when (stage) {
@@ -342,8 +369,180 @@ fun FolderSyncSheet(
                     Spacer(Modifier.height(AmSpace.s2))
                     LabeledField("名称 · 可选", title, "列表与通知里显示的名字") { title = it }
                 }
+                if (!statusOnTop && runnable) {
+                    Spacer(Modifier.height(AmSpace.s4))
+                    status()
+                }
             }
         }
+    }
+}
+
+// --- 运行状态 ------------------------------------------------------------------
+
+/**
+ * 这条同步此刻在做什么：进行中给进度条、百分比、明细、正在传的文件和取消；
+ * 闲着时给上次的结论和「立即同步」。数据与顶部提示、通知同源，三处看到的一样。
+ */
+@Composable
+private fun SyncStatusCard(
+    vm: ShortcutEditorViewModel,
+    key: String,
+    wide: Boolean,
+    enabled: Boolean,
+    onRun: () -> ActionResult,
+) {
+    val c = amColors
+    val lang = appLanguage
+    val t: (String) -> String = { AppTranslations.translate(it, lang) }
+    val running by vm.syncRunning.collectAsState()
+    val last by vm.syncLast.collectAsState()
+    var startError by remember { mutableStateOf<String?>(null) }
+    val mine = running?.takeIf { it.config.key == key }
+    val shape = RoundedCornerShape(AmShape.card)
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(c.surfaceSunken, shape)
+            .border(1.dp, c.line, shape)
+            .padding(AmSpace.s3),
+    ) {
+        if (mine != null) {
+            val p = mine.progress
+            val fraction = p.fraction
+            var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(mine.startedAt) {
+                while (true) {
+                    now = System.currentTimeMillis()
+                    delay(1_000)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = c.ink)
+                Spacer(Modifier.width(AmSpace.s2))
+                Column(Modifier.weight(1f)) {
+                    // 读屏只在阶段变化时播报，不每秒念一遍数字
+                    Text(
+                        when {
+                            p.phase == SyncProgress.Phase.CONNECTING -> "正在连接 NAS…"
+                            p.scanning -> "正在比对并同步"
+                            else -> "正在同步"
+                        },
+                        style = AmType.body,
+                        color = c.ink,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                    Text(SyncSummary.seconds(now - mine.startedAt), style = AmType.data, color = c.inkMuted)
+                }
+                if (fraction != null) {
+                    Text(SyncSummary.percent(fraction), style = AmType.cardTitle, color = c.ink)
+                }
+            }
+            Spacer(Modifier.height(AmSpace.s2))
+            val barModifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
+            if (fraction != null) {
+                val shown by animateFloatAsState(fraction, label = "sync-progress")
+                LinearProgressIndicator(
+                    progress = { shown },
+                    modifier = barModifier,
+                    color = c.ink,
+                    trackColor = c.line,
+                    gapSize = 0.dp,
+                    drawStopIndicator = {},
+                )
+            } else {
+                LinearProgressIndicator(modifier = barModifier, color = c.ink, trackColor = c.line, gapSize = 0.dp)
+            }
+            Spacer(Modifier.height(AmSpace.s1))
+            Text(SyncSummary.progress(p, mine.bytesPerSecond, t), style = AmType.data, color = c.ink)
+            SyncSummary.breakdown(p, t).takeIf { it.isNotEmpty() }?.let {
+                Text(it, style = AmType.data, color = c.inkMid)
+            }
+            if (p.current.isNotEmpty()) {
+                // 路径原样显示，不过翻译；长路径从中间省略，留住文件名
+                androidx.compose.material3.Text(
+                    p.current,
+                    style = AmType.data,
+                    color = c.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.MiddleEllipsis,
+                )
+            }
+            Spacer(Modifier.height(AmSpace.s2))
+            AmSecondaryButton("取消同步", vm::cancelSync, modifier = if (wide) Modifier else Modifier.fillMaxWidth())
+            return@Column
+        }
+
+        val done = last[key]
+        val other = running
+        val summary = @Composable { m: Modifier ->
+            Row(m, verticalAlignment = Alignment.CenterVertically) {
+                val ok = done?.report?.succeeded
+                Icon(
+                    when (ok) {
+                        true -> Icons.Outlined.CheckCircle
+                        false -> Icons.Outlined.ErrorOutline
+                        null -> Icons.Outlined.Sync
+                    },
+                    contentDescription = null,
+                    tint = when (ok) {
+                        true -> c.ok
+                        false -> c.accent
+                        null -> c.inkMid
+                    },
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(Modifier.width(AmSpace.s2))
+                Column(Modifier.weight(1f)) {
+                    if (done == null) {
+                        Text("本次还没有运行过", style = AmType.body, color = c.ink)
+                        Text("进度会显示在这里、屏幕顶部和通知栏", style = AmType.data, color = c.inkMuted)
+                    } else {
+                        val time = DateUtils.formatDateTime(LocalContext.current, done.at, DateUtils.FORMAT_SHOW_TIME)
+                        Text(t("上次同步") + " · " + time, style = AmType.body, color = c.ink)
+                        Text(
+                            listOf(SyncSummary.line(done.report, t), SyncSummary.meta(done.report))
+                                .filter { it.isNotEmpty() }
+                                .joinToString(" · "),
+                            style = AmType.data,
+                            color = if (done.report.succeeded) c.inkMid else c.accent,
+                        )
+                        SyncSummary.failures(done.report, limit = 3, t = t).takeIf { it.isNotEmpty() }?.let {
+                            androidx.compose.material3.Text(it, style = AmType.data, color = c.inkMuted)
+                        }
+                    }
+                }
+            }
+        }
+        val button = @Composable { m: Modifier ->
+            AmSecondaryButton(
+                "立即同步",
+                onClick = {
+                    startError = (onRun() as? ActionResult.Failed)?.let { t(it.message) }
+                },
+                enabled = enabled && other == null,
+                accent = true,
+                icon = Icons.Outlined.Sync,
+                modifier = m,
+            )
+        }
+        if (wide) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                summary(Modifier.weight(1f))
+                Spacer(Modifier.width(AmSpace.s2))
+                button(Modifier)
+            }
+        } else {
+            summary(Modifier)
+            Spacer(Modifier.height(AmSpace.s2))
+            button(Modifier.fillMaxWidth())
+        }
+        when {
+            other != null -> Hint("另一个同步正在进行 · " + other.config.displayName, Modifier.padding(top = 4.dp))
+            !enabled -> Hint("填完 NAS 目录与手机文件夹、允许文件访问后才能运行", Modifier.padding(top = 4.dp))
+        }
+        startError?.let { Hint("✗ $it", Modifier.padding(top = 4.dp), color = c.accent) }
     }
 }
 

@@ -52,7 +52,31 @@ class SyncBackend(
     private val credentials: SyncCredentials,
     private val translate: (String) -> String,
 ) {
-    data class Running(val config: SyncConfig, val progress: SyncProgress = SyncProgress())
+    data class Running(
+        val config: SyncConfig,
+        val progress: SyncProgress = SyncProgress(),
+        val startedAt: Long = System.currentTimeMillis(),
+        /** 平滑后的传输速度；没在传时为 0。 */
+        val bytesPerSecond: Long = 0,
+        private val sampledAt: Long = 0,
+        private val sampledBytes: Long = 0,
+    ) {
+        /** 换上新进度，顺手更新速度：每半秒取一次样，指数平滑，单个大文件卡一下不会让数字乱跳。 */
+        fun advance(p: SyncProgress, now: Long = android.os.SystemClock.elapsedRealtime()): Running {
+            if (sampledAt == 0L) return copy(progress = p, sampledAt = now, sampledBytes = p.bytes)
+            val dt = now - sampledAt
+            if (dt < SPEED_SAMPLE_MS) return copy(progress = p)
+            val instant = (p.bytes - sampledBytes).coerceAtLeast(0) * 1000 / dt
+            val speed = if (bytesPerSecond == 0L) instant else (bytesPerSecond * 0.7 + instant * 0.3).toLong()
+            return copy(progress = p, bytesPerSecond = speed, sampledAt = now, sampledBytes = p.bytes)
+        }
+    }
+
+    /** 一次同步的结果与结束时间，按 [SyncConfig.key] 记在内存里，供配置页显示「上次同步」。 */
+    data class Finished(val report: SyncReport, val at: Long)
+
+    private val _last = MutableStateFlow<Map<String, Finished>>(emptyMap())
+    val last: StateFlow<Map<String, Finished>> = _last.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val notifications = NotificationManagerCompat.from(context)
@@ -175,6 +199,7 @@ class SyncBackend(
         _state.value = null
         notifications.cancel(PROGRESS_ID)
         notifyResult(config, report)
+        _last.update { it + (config.key to Finished(report, System.currentTimeMillis())) }
         onFinished?.invoke(config, report)
     }
 
@@ -196,7 +221,7 @@ class SyncBackend(
                 remote = SmbSide(connection.share, config.remoteRoot),
                 config = config,
                 baseline = SyncBaseline.load(file, signature),
-                onProgress = { p -> _state.update { it?.copy(progress = p) } },
+                onProgress = { p -> _state.update { it?.advance(p) } },
             )
             this.engine = engine
             if (cancelRequested) engine.cancel()
@@ -226,14 +251,9 @@ class SyncBackend(
         ensureChannels()
         val name = running?.config?.displayName ?: translate("文件夹同步")
         val p = running?.progress ?: SyncProgress()
-        val text = when {
-            p.phase == SyncProgress.Phase.CONNECTING && p.done == 0 && p.scanned == 0 -> translate("正在连接 NAS…")
-            else -> listOfNotNull(
-                p.done.takeIf { it > 0 }?.let { translate("已处理") + " " + it },
-                p.scanned.takeIf { it > 0 }?.let { translate("已检查") + " " + it },
-                SyncSummary.size(p.bytes).takeIf { p.bytes > 0 },
-            ).joinToString(" · ").ifEmpty { translate("正在比对文件…") }
-        }
+        val text = SyncSummary.progress(p, running?.bytesPerSecond ?: 0, translate)
+        val fraction = p.fraction
+        val detail = listOf(SyncSummary.breakdown(p, translate), p.current).filter { it.isNotEmpty() }.joinToString("\n")
         val cancel = PendingIntent.getBroadcast(
             context,
             0,
@@ -244,8 +264,13 @@ class SyncBackend(
             .setSmallIcon(R.drawable.ic_logo_mark)
             .setContentTitle(name)
             .setContentText(text)
-            .setSubText(p.current.takeIf { it.isNotEmpty() }?.substringAfterLast('/'))
-            .setProgress(0, 0, true)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(if (detail.isEmpty()) text else text + "\n" + detail))
+            .setSubText(fraction?.let(SyncSummary::percent))
+            .setProgress(100, ((fraction ?: 0f) * 100).toInt(), fraction == null)
+            // 系统自己走的计时：不用为了跳秒数每秒重发一次通知
+            .setWhen(running?.startedAt ?: System.currentTimeMillis())
+            .setShowWhen(true)
+            .setUsesChronometer(true)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -326,5 +351,6 @@ class SyncBackend(
         private const val CHANNEL_PROGRESS = "sync_progress"
         private const val CHANNEL_RESULT = "sync_result"
         private const val PROGRESS_INTERVAL_MS = 1_000L
+        private const val SPEED_SAMPLE_MS = 500L
     }
 }
