@@ -140,6 +140,22 @@ class SyncEngineTest {
         Result(outcome.report, outcome.baseline)
     }
 
+    @Test
+    fun progressReportsPlannedWorkOnceComparisonEnds() = runBlocking {
+        val l = FakeSide().apply { put("a.txt", "AAAA", 5_000); put("sub/b.txt", "BBBBBB", 6_000) }
+        val r = FakeSide()
+        val seen = java.util.Collections.synchronizedList(ArrayList<com.actionmental.core.sync.SyncProgress>())
+        SyncEngine(l, r, cfg(), emptyMap(), onProgress = { seen.add(it) }).run()
+
+        assertTrue("比对没走完时不给比例", seen.filter { it.scanning }.all { it.fraction == null })
+        val last = seen.last()
+        assertFalse(last.scanning)
+        assertEquals(2, last.planned)
+        assertEquals(10L, last.plannedBytes)
+        assertEquals(2, last.uploaded)
+        assertEquals("字节传满也只到 99%，100% 留给结束", 0.99f, last.fraction!!, 0.0001f)
+    }
+
     // --- 单向 ---------------------------------------------------------------
 
     @Test
