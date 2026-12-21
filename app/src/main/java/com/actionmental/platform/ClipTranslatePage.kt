@@ -300,7 +300,7 @@ internal class ClipTranslatePage(
     private fun focusChanged(field: EditText, focused: Boolean) {
         if (focused) onSourceFocus?.invoke(field)
         // Moving between the two fields must not hand the input back in between.
-        else field.post { if (!sourceField.hasFocus() && !instructionField.hasFocus()) onSourceFocus?.invoke(null) }
+        else field.post { if (!editing) onSourceFocus?.invoke(null) }
     }
 
     /** True while either editable field has focus: typed keys belong to it, not to page shortcuts. */

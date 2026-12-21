@@ -806,9 +806,8 @@ class ClipPanel(
         holder.index = index
         holder.preview.text = ClipPolicy.preview(entry.text)
         if (entry.pinned) {
-            // 置顶的待在自己那一段里，不必再写「置顶」；它们是反复用的固定内容，认得出正文就够了。
-            // 单列时压成一行，把高度让给最近的；两栏时左栏自己滚，给两行
-            holder.preview.maxLines = if (columns) 2 else 1
+            // 置顶的待在自己那一段里，不必再写「置顶」；它们是反复用的固定内容，认得出正文就够了，一行即可
+            holder.preview.maxLines = 1
             holder.meta.visibility = View.GONE
             view.minimumHeight = dp(view.context, 44f).toInt()
         } else {
