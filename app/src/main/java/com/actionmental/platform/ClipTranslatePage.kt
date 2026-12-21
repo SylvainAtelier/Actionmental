@@ -30,11 +30,13 @@ import android.widget.Space
 import android.widget.TextView
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
+import androidx.core.widget.TextViewCompat
 import com.actionmental.core.clip.ClipTranslationState
 import com.actionmental.core.translate.TranslationHistoryEntry
 import com.actionmental.core.translate.TranslationLanguage
 import com.actionmental.core.translate.TranslationRequest
 import com.actionmental.core.translate.TextAction
+import com.actionmental.core.translate.AskTurn
 
 /**
  * Editable draft detail. Opening, editing or changing language never makes a request.
@@ -66,6 +68,9 @@ internal class ClipTranslatePage(
     onHistory: () -> Unit,
     onSettings: () -> Unit,
     onSpeech: (() -> Unit)? = null,
+    /** null hides the question-and-answer mode. */
+    askHost: ClipAskView.Host? = null,
+    askTurns: List<AskTurn> = emptyList(),
 ) {
     enum class ButtonStyle { TEXT, OUTLINE, PRIMARY }
 
@@ -101,6 +106,10 @@ internal class ClipTranslatePage(
     var action: TextAction = TextAction.of(initialTarget?.id)
         private set
     var onAction: ((TextAction) -> Unit)? = null
+    /** Question-and-answer mode: the conversation replaces the source and result panes. */
+    var asking = false
+        private set
+    var onAsking: ((Boolean) -> Unit)? = null
     var onInstructionChanged: ((String) -> Unit)? = null
     /** The language to return to when switching back to translation. */
     private var lastLanguage: TranslationLanguage? = initialTarget?.takeIf { action == TextAction.TRANSLATE }
@@ -295,7 +304,18 @@ internal class ClipTranslatePage(
     }
 
     /** True while either editable field has focus: typed keys belong to it, not to page shortcuts. */
-    val editing: Boolean get() = sourceField.hasFocus() || instructionField.hasFocus()
+    val editing: Boolean get() = sourceField.hasFocus() || instructionField.hasFocus() || ask?.editing == true
+
+    fun setAsking(on: Boolean) {
+        if (ask == null || asking == on || inserting) return
+        asking = on
+        if (sourceField.hasFocus() || instructionField.hasFocus() || ask.editing) view.requestFocus()
+        actionsInHeader?.let(::placeActions)
+        refresh()
+        onAsking?.invoke(on)
+    }
+
+    fun scrollToEnd() = scroll.post { scroll.smoothScrollTo(0, content.height) }
 
     // --- Source ---------------------------------------------------------------
 
@@ -449,12 +469,19 @@ internal class ClipTranslatePage(
     }
     private val footer = LinearLayout(context)
 
+    val ask: ClipAskView? = askHost?.let { host ->
+        ClipAskView(context, askTurns, colors, tr,
+            { label, click -> compact(button(label, ButtonStyle.TEXT, click)) },
+            { label, click -> button(label, ButtonStyle.PRIMARY, click) }, host).apply { view.visibility = View.GONE }
+    }
+
     private val panes = LinearLayout(context)
     val draft = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         addView(actionBar, LinearLayout.LayoutParams(-1, -2))
         addView(languageBar, LinearLayout.LayoutParams(-1, -2))
         addView(instructionPane, LinearLayout.LayoutParams(-1, -2))
+        ask?.let { addView(it.view, LinearLayout.LayoutParams(-1, -2)) }
         addView(panes, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(context, 4) })
         addView(footer, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(context, 16) })
     }
@@ -503,8 +530,12 @@ internal class ClipTranslatePage(
         }
         TextAction.entries.forEach { item ->
             val name = tr(item.label)
-            actionChips.addView(chip(context, item.id, name, tr("处理方式") + " " + name) { onAction?.invoke(item) })
+            actionChips.addView(chip(context, item.id, name, tr("处理方式") + " " + name) {
+                if (asking) setAsking(false)
+                if (item != action) onAction?.invoke(item)
+            })
         }
+        if (ask != null) actionChips.addView(chip(context, ASK_ID, tr("问答"), tr("向模型提问，可连续追问")) { setAsking(true) })
         ViewCompat.setAccessibilityPaneTitle(view, tr("翻译"))
         fitWorkspace()
         refresh()
@@ -589,25 +620,27 @@ internal class ClipTranslatePage(
             else bottomBar.addView(actions, LinearLayout.LayoutParams(-1, -2))
             refresh()
         }
-        headerActions.visibility = if (inHeader) View.VISIBLE else View.GONE
+        // Asking has its own send button under the conversation.
+        headerActions.visibility = if (inHeader && !asking) View.VISIBLE else View.GONE
         // On a phone the history list replaces the draft; there is nothing to act on.
-        bottomBar.visibility = if (!inHeader && !historyExpanded) View.VISIBLE else View.GONE
+        bottomBar.visibility = if (!inHeader && !historyExpanded && !asking) View.VISIBLE else View.GONE
     }
 
     /** The title names the current action, so the mode is never only implied by a highlighted chip. */
     private fun fitHeader() {
         val inHistory = narrow && historyExpanded
         val translating = action == TextAction.TRANSLATE
-        setIfChanged(title, if (inHistory) tr("历史记录") else tr(action.label))
+        setIfChanged(title, if (inHistory) tr("历史记录") else if (asking) tr("问答") else tr(action.label))
         setIfChanged(subtitle, tr(when {
             inHistory -> "仅保存在本机"
+            asking -> "发送时才联网 · 点复制时才写入剪贴板"
             translating -> "点击翻译时才联网 · 点复制时才写入剪贴板"
             else -> "点击处理时才联网 · 点复制时才写入剪贴板"
         }))
         setIfChanged(sourceField, tr(if (translating) "输入或粘贴要翻译的原文" else "输入或粘贴要处理的文字"), hint = true)
         ViewCompat.setAccessibilityPaneTitle(view, tr(action.label))
         back.contentDescription = tr(if (inHistory) "返回翻译详情" else "返回列表")
-        historyButton.visibility = if (inHistory) View.GONE else View.VISIBLE
+        historyButton.visibility = if (inHistory || asking) View.GONE else View.VISIBLE
         historyButton.text = tr(if (historyExpanded) "收起历史记录" else "历史记录")
     }
 
@@ -653,10 +686,14 @@ internal class ClipTranslatePage(
 
         val translating = action == TextAction.TRANSLATE
         markChips(chips, target?.id)
-        markChips(actionChips, action.id)
-        val languageVisibility = if (translating) View.VISIBLE else View.GONE
+        markChips(actionChips, if (asking) ASK_ID else action.id)
+        ask?.view?.visibility = if (asking) View.VISIBLE else View.GONE
+        ask?.let { if (it.inserting != inserting) { it.inserting = inserting; it.render() } }
+        val workVisibility = if (asking) View.GONE else View.VISIBLE
+        if (panes.visibility != workVisibility) { panes.visibility = workVisibility; footer.visibility = workVisibility }
+        val languageVisibility = if (translating && !asking) View.VISIBLE else View.GONE
         if (languageBar.visibility != languageVisibility) languageBar.visibility = languageVisibility
-        val instructionVisibility = if (action == TextAction.CUSTOM) View.VISIBLE else View.GONE
+        val instructionVisibility = if (action == TextAction.CUSTOM && !asking) View.VISIBLE else View.GONE
         if (instructionPane.visibility != instructionVisibility) instructionPane.visibility = instructionVisibility
         instructionField.isEnabled = !inserting
         val verb = tr(action.label)
@@ -728,8 +765,10 @@ internal class ClipTranslatePage(
 
     /** Text buttons in label rows: a quiet 36dp pill inside the 48dp target, so they read as buttons. */
     private fun <T : Button> compact(button: T): T = button.apply {
-        val side = dp(12)
-        setPadding(side, 0, side, 0)
+        // Autosize on a wrap_content width truncates instead of growing: these labels size the button.
+        TextViewCompat.setAutoSizeTextTypeWithDefaults(this, TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        ellipsize = null
         minWidth = dp(48)
         minimumWidth = minWidth
         setTextColor(colors.ink)
@@ -744,6 +783,8 @@ internal class ClipTranslatePage(
         }, 0, inset, 0, inset)
         background = RippleDrawable(ColorStateList.valueOf(colors.ripple), pill,
             InsetDrawable(GradientDrawable().apply { cornerRadius = radius; setColor(Color.WHITE) }, 0, inset, 0, inset))
+        // After the background: an inset drawable reports its insets as padding and would zero these.
+        setPadding(dp(12), 0, dp(12), 0)
     }
 
     /** A 48dp label row; every section starts with one so labels share a baseline across columns. */
@@ -781,7 +822,6 @@ internal class ClipTranslatePage(
         minWidth = dp(context, 56)
         minimumWidth = minWidth
         val inset = dp(context, 6)
-        setPadding(dp(context, 14), inset, dp(context, 14), inset)
         val radius = dp(context, 18).toFloat()
         fun pill(fill: Int, stroke: Int, width: Int) = InsetDrawable(GradientDrawable().apply {
             cornerRadius = radius
@@ -801,6 +841,7 @@ internal class ClipTranslatePage(
             arrayOf(intArrayOf(android.R.attr.state_selected), intArrayOf()),
             intArrayOf(colors.accentInk, colors.ink),
         ))
+        setPadding(dp(context, 14), inset, dp(context, 14), inset)
         setOnClickListener { if (!isSelected) onPick() }
         layoutParams = ViewGroup.LayoutParams(-2, -2)
     }
@@ -836,6 +877,8 @@ internal class ClipTranslatePage(
     private fun dp(context: Context, value: Int) = (context.resources.displayMetrics.density * value).toInt()
 
     private companion object {
+        const val ASK_ID = "ask"
+
         /** Up to this many languages show as chips; more open a popup instead of wrapping into a wall. */
         const val MAX_CHIPS = 6
 

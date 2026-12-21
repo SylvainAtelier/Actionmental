@@ -577,6 +577,17 @@ class AppGraph private constructor(context: Context) {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(MainActivity.EXTRA_TRANSLATION_SETTINGS, true))
         },
+        onAsk = miniMaxTranslator::ask,
+        guardState = clipGuard.state,
+        onOpenGuard = {
+            appContext.startActivity(Intent(appContext, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(MainActivity.EXTRA_CLIPBOARD, true))
+        },
+        onOpenApp = {
+            appContext.startActivity(Intent(appContext, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        },
     )
 
     private fun quickActionOf(shortcut: Shortcut): ClipPanel.QuickAction {

@@ -56,6 +56,12 @@ class MiniMaxTranslator internal constructor(
         return executeRequest(null, openConnection, requestBody(request), ::parseResponse)
     }
 
+    suspend fun ask(request: AskRequest): TranslationResult {
+        request.validate()
+        return executeRequest(null, openConnection,
+            requestBody(request.model, AskRequest.SYSTEM, request.turns.map { it.fromUser to it.text }), ::parseResponse)
+    }
+
     /** Draft credentials are used only for this request and are never stored. */
     suspend fun listModels(tokenDraft: String? = null): List<String> {
         if (tokenDraft != null) validateToken(tokenDraft.trim())
@@ -212,16 +218,22 @@ class MiniMaxTranslator internal constructor(
         /** M3.1-Flash rejects disabled thinking (error 2013); thinking tokens count toward max_tokens. */
         internal fun requiresThinking(model: String): Boolean = model.startsWith("MiniMax-M3.1-Flash", ignoreCase = true)
 
-        internal fun requestBody(request: TranslationRequest): String = buildJsonObject {
-            val thinking = requiresThinking(request.model)
-            put("model", request.model)
+        internal fun requestBody(request: TranslationRequest): String =
+            requestBody(request.model, request.prompt, listOf(true to request.source))
+
+        /** [messages] pairs are (fromUser, text), oldest first. */
+        internal fun requestBody(model: String, system: String, messages: List<Pair<Boolean, String>>): String = buildJsonObject {
+            val thinking = requiresThinking(model)
+            put("model", model)
             put("max_tokens", if (thinking) 24_576 else 8192)
             put("stream", false)
             putJsonObject("thinking") { put("type", if (thinking) "adaptive" else "disabled") }
             if (thinking) putJsonObject("output_config") { put("effort", "low") }
-            put("system", request.prompt)
+            put("system", system)
             putJsonArray("messages") {
-                addJsonObject { put("role", "user"); put("content", request.source) }
+                messages.forEach { (fromUser, text) ->
+                    addJsonObject { put("role", if (fromUser) "user" else "assistant"); put("content", text) }
+                }
             }
         }.toString()
 

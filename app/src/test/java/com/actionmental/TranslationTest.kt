@@ -48,6 +48,20 @@ class TranslationTest {
         assertEquals("disabled", body["thinking"]!!.jsonObject["type"]!!.jsonPrimitive.content)
     }
 
+    @Test fun askTrimsOldestExchangesAndKeepsTurnOrder() {
+        val long = "x".repeat(AskRequest.MAX_CONTEXT / 2)
+        val history = listOf(AskTurn(true, long), AskTurn(false, long), AskTurn(true, "q2"), AskTurn(false, "a2"))
+        val ask = AskRequest.of(history, "q3", "MiniMax-M2.7")
+        assertEquals(listOf("q2", "a2", "q3"), ask.turns.map { it.text })
+        ask.validate()
+        expectFailure(TranslationFailure.INVALID_REQUEST) { ask.copy(turns = ask.turns.dropLast(1)).validate() }
+
+        val body = Json.parseToJsonElement(MiniMaxTranslator.requestBody(ask.model, AskRequest.SYSTEM,
+            ask.turns.map { it.fromUser to it.text })).jsonObject
+        assertEquals(listOf("user", "assistant", "user"),
+            body["messages"]!!.jsonArray.map { it.jsonObject["role"]!!.jsonPrimitive.content })
+    }
+
     @Test fun flashModelKeepsRequiredThinking() {
         val body = Json.parseToJsonElement(MiniMaxTranslator.requestBody(request.copy(model = "MiniMax-M3.1-Flash"))).jsonObject
         assertEquals("adaptive", body["thinking"]!!.jsonObject["type"]!!.jsonPrimitive.content)

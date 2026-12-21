@@ -74,6 +74,9 @@ import com.actionmental.core.translate.TranslationRequest
 import com.actionmental.core.translate.TextAction
 import com.actionmental.core.translate.TranslationResult
 import com.actionmental.core.translate.TranslationHistoryEntry
+import com.actionmental.core.translate.AskRequest
+import com.actionmental.core.translate.AskTurn
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 
 /**
@@ -150,6 +153,13 @@ class ClipPanel(
     private val canInsertText: () -> Boolean = { false },
     /** No captured field: write into whatever has input focus now, or copy and say so. */
     private val onInsertFocused: suspend (String) -> Unit = {},
+    private val onAsk: suspend (AskRequest) -> TranslationResult = { error("Asking is not configured") },
+    /** null hides the clipboard-guard chip. */
+    private val guardState: StateFlow<ClipGuard.State>? = null,
+    /** Panel already closed: open the app's clipboard-guard settings. */
+    private val onOpenGuard: () -> Unit = {},
+    /** Panel already closed: open the app. */
+    private val onOpenApp: () -> Unit = {},
 ) {
     /** 一格快捷操作。[glyph] 是图标中央那一个字，[combo] 是触发它的组合键写法。 */
     data class QuickAction(val id: String, val name: String, val glyph: String, val combo: String)
@@ -242,6 +252,13 @@ class ClipPanel(
     private var translationDraft: ClipTranslatePage? = null
     private var translationJob: Job? = null
     private var translationRequest = 0L
+    /** The conversation outlives the page and the panel, like [speechDraft]; only the process ending clears it. */
+    private var askTurns: List<AskTurn> = emptyList()
+    private var askMode = false
+    private var askJob: Job? = null
+    private var askRequest = 0L
+    private var guardChip: ClipGuardChip? = null
+    private var guardJob: Job? = null
     private var historyRequest = 0L
 
     /** Shared detail navigation keeps browsing state and editor IME behavior intact. */
@@ -369,6 +386,9 @@ class ClipPanel(
         pipeline.modal = ::onKey
         render()
         load(state.query, limit)
+        guardState?.let { flow ->
+            guardJob = scope.launch { flow.collect { value -> main.post { if (root === view) guardChip?.bind(value) } } }
+        }
     }
 
     private fun close() {
@@ -386,6 +406,10 @@ class ClipPanel(
         historyRequest++
         translationJob?.cancel()
         translationJob = null
+        cancelAsk()
+        guardJob?.cancel()
+        guardJob = null
+        guardChip = null
         translationPage = null
         translationDraft = null
         menuLayer = null
@@ -434,6 +458,7 @@ class ClipPanel(
         translationPage?.let { page ->
             if (e.repeatCount == 0 && isToggle(e)) { close(); return true }
             val key = TranslationPanelKeys.map(e.keyCode, modifiers, pick)
+            page.ask?.takeIf { page.asking }?.let { ask -> return onAskKey(page, ask, key, e) }
             if (page.editing && !page.inserting) {
                 when (key) {
                     TranslationPanelKey.Escape -> if (e.repeatCount == 0) escapeTranslation()
@@ -787,13 +812,14 @@ class ClipPanel(
             holder.meta.visibility = View.GONE
             view.minimumHeight = dp(view.context, 44f).toInt()
         } else {
-            holder.preview.maxLines = 2
+            // One line plus its source keeps rows at the 48dp target; the full text is a tap or a search away.
+            holder.preview.maxLines = 1
             holder.meta.visibility = View.VISIBLE
             holder.meta.text = listOfNotNull(
                 entry.sourcePackage?.let { labelOf(parent.context, it) },
                 translate(ClipPolicy.age(System.currentTimeMillis(), entry.lastUsedAtMs)),
             ).joinToString(" · ")
-            view.minimumHeight = dp(view.context, 52f).toInt()
+            view.minimumHeight = dp(view.context, 48f).toInt()
         }
         bindSelection(holder)
         maybeLoadMore(index)
@@ -878,7 +904,7 @@ class ClipPanel(
         var index = -1
     }
 
-    /** 一行：左侧强调条 + 序号角标 + 两行预览与来源。至少 52dp 高，手指点得准。 */
+    /** 一行：左侧强调条 + 序号角标 + 一行预览与来源。至少 48dp 高，手指点得准。 */
     private fun createRow(context: Context): View {
         val bar = View(context).apply {
             background = GradientDrawable().apply {
@@ -913,7 +939,7 @@ class ClipPanel(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(context, 2f).toInt(), 0, 0)
+            includeFontPadding = false
         }
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -929,8 +955,8 @@ class ClipPanel(
         return LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(context, 52f).toInt()
-            val padV = dp(context, 8f).toInt()
+            minimumHeight = dp(context, 48f).toInt()
+            val padV = dp(context, 5f).toInt()
             setPadding(dp(context, 4f).toInt(), padV, dp(context, 12f).toInt(), padV)
             this.background = RippleDrawable(ColorStateList.valueOf(palette.ripple), background, mask)
             addView(bar)
@@ -1145,9 +1171,10 @@ class ClipPanel(
                         leaveTranslation()
                         openSpeech(source, autoStart = true)
                     }
-                }))
+                }), askHost = askHost(), askTurns = askTurns)
             translationPage = page
             translationDraft = page
+            if (askMode) page.setAsking(true)
             page.onSourceChanged = { value ->
                 if (translationPage === page && !page.inserting && value != page.source) {
                     cancelTranslation()
@@ -1166,6 +1193,10 @@ class ClipPanel(
                 }
             }
             page.onAction = { action -> selectTextAction(page, action) }
+            page.onAsking = { on ->
+                askMode = on
+                focusTranslationSource(page)
+            }
             page.onInstructionChanged = {
                 if (translationPage === page && page.action == TextAction.CUSTOM && !page.inserting) {
                     cancelTranslation()
@@ -1189,6 +1220,77 @@ class ClipPanel(
                 page.refresh()
             }
         }
+    }
+
+    // --- Ask ------------------------------------------------------------------
+
+    private fun askHost() = object : ClipAskView.Host {
+        override fun send(history: List<AskTurn>, question: String) = sendAsk(history, question)
+        override fun cancel() {
+            cancelAsk()
+            translationPage?.ask?.fail(translate("已停止，问题已放回输入框"))
+        }
+        override fun copy(text: String) = copyText(text)
+        override fun insert(text: String) { translationPage?.let { insertTranslation(it, text) } }
+        override fun saved(turns: List<AskTurn>) { askTurns = turns }
+        override fun focus(field: EditText, focused: Boolean) {
+            val page = translationPage ?: return
+            if (focused && !page.inserting) {
+                translationInputBorrowed = true
+                setWindowIme(true)
+                showKeyboard(field)
+            } else if (!focused) field.post { if (!page.editing) returnTranslationInput(page) }
+        }
+        override fun changed() { translationPage?.scrollToEnd() }
+    }
+
+    private fun sendAsk(history: List<AskTurn>, question: String) {
+        val page = translationPage ?: return
+        val ask = page.ask ?: return
+        returnTranslationInput(page)
+        if (!translationConfigured()) {
+            ask.fail(translate("尚未配置翻译密钥，请前往翻译设置；打开设置将离开当前输入目标"))
+            return
+        }
+        cancelAsk()
+        val token = askRequest
+        val request = AskRequest.of(history, question, translationSettings().model)
+        askJob = scope.launch {
+            val result = try { Result.success(onAsk(request)) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { Result.failure(error) }
+            main.post {
+                if (token != askRequest || root == null) return@post
+                val view = translationDraft?.ask ?: return@post
+                result.fold({ view.answer(it.text) }, { error ->
+                    onError("Ask model", error)
+                    view.fail(translate(com.actionmental.ui.translationFailureMessage(error)))
+                })
+            }
+        }
+    }
+
+    private fun cancelAsk() {
+        askRequest++
+        askJob?.cancel()
+        askJob = null
+    }
+
+    /** Ctrl+Enter sends; Esc stops a request before it leaves the page. Target keys mean nothing here. */
+    private fun onAskKey(page: ClipTranslatePage, ask: ClipAskView, key: TranslationPanelKey?, e: NormalizedKeyEvent): Boolean? {
+        if (page.inserting && key != TranslationPanelKey.Escape && key != TranslationPanelKey.BackToList) return true
+        when (key) {
+            TranslationPanelKey.Confirm -> if (e.repeatCount == 0) ask.submit()
+            TranslationPanelKey.Escape -> if (e.repeatCount == 0) {
+                if (ask.loading && !(translationInputBorrowed && imeVisible())) {
+                    cancelAsk()
+                    ask.fail(translate("已停止，问题已放回输入框"))
+                } else escapeTranslation()
+            }
+            TranslationPanelKey.BackToList -> if (e.repeatCount == 0) leaveTranslation()
+            else -> return if (page.editing) null else true
+        }
+        return true
     }
 
     // --- Speech ---------------------------------------------------------------
@@ -1422,6 +1524,7 @@ class ClipPanel(
 
     /** Opening lands in the source with the keyboard up; [ClipTranslatePage.onSourceFocus] borrows the input. */
     private fun focusTranslationSource(page: ClipTranslatePage) {
+        page.ask?.takeIf { page.asking }?.let { it.input.requestFocus(); return }
         // Hidden behind the phone-sized history list the field cannot take focus.
         if (!page.sourceField.requestFocus()) page.confirm.requestFocus()
     }
@@ -1481,6 +1584,7 @@ class ClipPanel(
         if (page.editing) page.view.requestFocus()
         page.sourceField.clearFocus()
         page.instructionField.clearFocus()
+        page.ask?.input?.clearFocus()
         setWindowIme(false)
         onInputReturned()
     }
@@ -1558,6 +1662,10 @@ class ClipPanel(
     private fun copyTranslation(page: ClipTranslatePage) {
         val text = page.result ?: return
         if (page.inserting || page.loading) return
+        copyText(text)
+    }
+
+    private fun copyText(text: String) {
         val host = root ?: return
         scope.launch {
             val copied = try { onCopyTranslation(text) }
@@ -1570,8 +1678,8 @@ class ClipPanel(
         }
     }
 
-    private fun insertTranslation(page: ClipTranslatePage) {
-        val text = page.result ?: return
+    private fun insertTranslation(page: ClipTranslatePage, answer: String? = null) {
+        val text = answer ?: page.result ?: return
         val host = root ?: return
         val lp = params ?: return
         if (page.inserting || page.loading) return
@@ -1592,9 +1700,11 @@ class ClipPanel(
                     if (success) close() else {
                         restoreTranslationWindow()
                         page.inserting = false
-                        page.error = translate("未能写入原输入框，请回到原应用聚焦后重试；译文已保留")
+                        val ask = page.ask?.takeIf { page.asking }
+                        if (ask == null) page.error = translate("未能写入原输入框，请回到原应用聚焦后重试；译文已保留")
                         page.refresh()
-                        page.confirm.requestFocus()
+                        if (ask != null) ask.fail(translate("未能写入原输入框，请回到原应用聚焦后重试"))
+                        else page.confirm.requestFocus()
                     }
                 }
             }
@@ -1981,7 +2091,9 @@ class ClipPanel(
     /** 窗口刚改成可接输入法，输入连接下一帧才起来：晚一点再叫键盘。接着实体键盘时系统自己不弹，不用管。 */
     private fun showKeyboard(field: EditText) {
         field.postDelayed({
-            val translationField = translationPage?.let { it.sourceField === field || it.instructionField === field } == true ||
+            val translationField = translationPage?.let {
+                it.sourceField === field || it.instructionField === field || it.ask?.input === field
+            } == true ||
                 speechPage?.draftField === field
             if (editor?.field !== field && (!translationField || !translationInputBorrowed || !field.hasFocus())) return@postDelayed
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) field.windowInsetsController?.show(WindowInsets.Type.ime())
@@ -2238,11 +2350,11 @@ class ClipPanel(
         quickBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                .apply { topMargin = dp(context, 14f).toInt() }
+                .apply { topMargin = dp(context, 10f).toInt() }
         }
         repeat(QUICK_SLOTS) { slot ->
             val tile = FrameLayout(context).apply {
-                layoutParams = LinearLayout.LayoutParams(0, dp(context, 56f).toInt(), 1f)
+                layoutParams = LinearLayout.LayoutParams(0, dp(context, 48f).toInt(), 1f)
                     .apply { if (slot > 0) marginStart = dp(context, 10f).toInt() }
                 setOnClickListener { guarded("快捷操作") { onQuickTap(slot, this) } }
                 setOnLongClickListener {
@@ -2478,10 +2590,30 @@ class ClipPanel(
             addView(translationSwitch)
             addView(speechButton, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(context, 8f).toInt() })
         }
+        val openApp = headerPill(context, com.actionmental.R.drawable.ic_panel_open_app, palette.field, palette.line,
+            palette.mid, palette.ripple, visualDp = 30f, textSp = 12.5f) {
+            guarded("打开应用") { close(); onOpenApp() }
+        }.apply {
+            text = translate("打开应用")
+            contentDescription = translate("关闭面板并打开 Actionmental")
+        }
+        val chip = guardState?.let {
+            ClipGuardChip(context, palette, translate, { pkg -> labelOf(context, pkg) }) {
+                guarded("打开读取屏障") { close(); onOpenGuard() }
+            }.also { chip -> guardChip = chip; chip.bind(it.value) }
+        }
         val titles = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            addView(title.apply { layoutParams = LinearLayout.LayoutParams(-1, -2) })
-            addView(countView)
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(title.apply { layoutParams = LinearLayout.LayoutParams(-2, -2) })
+                addView(openApp, (openApp.layoutParams as LinearLayout.LayoutParams).apply { marginStart = dp(context, 10f).toInt() })
+            }, LinearLayout.LayoutParams(-1, -2))
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(countView)
+                chip?.let { addView(it.view, (it.view.layoutParams as LinearLayout.LayoutParams).apply { marginStart = dp(context, 8f).toInt() }) }
+            }, LinearLayout.LayoutParams(-1, -2))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val header = object : LinearLayout(context) {
@@ -2502,7 +2634,7 @@ class ClipPanel(
                 titles.layoutParams = LinearLayout.LayoutParams(if (stacked) -1 else 0, -2, if (stacked) 0f else 1f)
                 tools.orientation = if (compact) VERTICAL else HORIZONTAL
                 tools.layoutParams = LinearLayout.LayoutParams(if (stacked) -1 else -2, -2).apply {
-                    topMargin = if (stacked) dp(context, 12f).toInt() else 0
+                    topMargin = if (stacked) dp(context, 8f).toInt() else 0
                     marginStart = if (stacked) 0 else dp(context, 12f).toInt()
                 }
                 listOf(translationSwitch, speechButton).forEachIndexed { index, button ->
@@ -2527,7 +2659,7 @@ class ClipPanel(
             typeface = Typeface.MONOSPACE
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.START
-            val padV = dp(context, 10f).toInt()
+            val padV = dp(context, 8f).toInt()
             setPadding(dp(context, 12f).toInt(), padV, dp(context, 12f).toInt(), padV)
             background = GradientDrawable().apply {
                 cornerRadius = dp(context, 14f)
@@ -2535,7 +2667,7 @@ class ClipPanel(
                 setStroke(dp(context, 1f).toInt(), palette.line)
             }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                .apply { topMargin = dp(context, 12f).toInt(); bottomMargin = dp(context, 10f).toInt() }
+                .apply { topMargin = dp(context, 10f).toInt(); bottomMargin = dp(context, 6f).toInt() }
         }
         // 先赋值、再配置：setOnScrollListener 会当场回调一次 onScroll，
         // 回调里要用到两个列表 —— 写在 `listView = ListView().apply { … }` 里时字段还没赋上，
