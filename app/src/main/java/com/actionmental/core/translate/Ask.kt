@@ -1,7 +1,17 @@
 package com.actionmental.core.translate
 
+import kotlinx.serialization.Serializable
+
 /** One message of a question-and-answer conversation with the model. */
+@Serializable
 data class AskTurn(val fromUser: Boolean, val text: String)
+
+/** A saved conversation; [id] is its creation time, so it also orders conversations started in one session. */
+@Serializable
+data class AskConversation(val id: Long, val turns: List<AskTurn>, val updatedAtMs: Long) {
+    /** The first line of the opening question. */
+    val title: String get() = turns.firstOrNull()?.text?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()?.take(80).orEmpty()
+}
 
 /** A multi-turn question; [turns] alternate user/assistant and end with the user's question. */
 data class AskRequest(val turns: List<AskTurn>, val model: String) {
@@ -17,7 +27,7 @@ data class AskRequest(val turns: List<AskTurn>, val model: String) {
         /** Context budget in characters; the oldest exchanges are dropped first. */
         const val MAX_CONTEXT = 24_000
         const val SYSTEM = "You are a concise, accurate assistant. Answer in the language of the user's latest message. " +
-            "Prefer short paragraphs or lists; say so plainly when you are unsure."
+            "Use Markdown where it helps: lists, code blocks and tables. Say so plainly when you are unsure."
 
         /**
          * The conversation sent for [question]: earlier turns trimmed from the oldest whole exchange,

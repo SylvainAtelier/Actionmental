@@ -36,7 +36,7 @@ import com.actionmental.core.translate.TranslationHistoryEntry
 import com.actionmental.core.translate.TranslationLanguage
 import com.actionmental.core.translate.TranslationRequest
 import com.actionmental.core.translate.TextAction
-import com.actionmental.core.translate.AskTurn
+import com.actionmental.core.translate.AskConversation
 
 /**
  * Editable draft detail. Opening, editing or changing language never makes a request.
@@ -70,7 +70,7 @@ internal class ClipTranslatePage(
     onSpeech: (() -> Unit)? = null,
     /** null hides the question-and-answer mode. */
     askHost: ClipAskView.Host? = null,
-    askTurns: List<AskTurn> = emptyList(),
+    askConversation: AskConversation? = null,
 ) {
     enum class ButtonStyle { TEXT, OUTLINE, PRIMARY }
 
@@ -185,10 +185,14 @@ internal class ClipTranslatePage(
         maxLines = 2
         ellipsize = TextUtils.TruncateAt.END
     }
+    /** One place for history in both modes: translations, or saved conversations while asking. */
     private val historyButton = compact(button(tr("历史记录"), ButtonStyle.TEXT) {
-        historyExpanded = !historyExpanded
-        fitWorkspace()
-        onHistory()
+        val conversations = ask?.takeIf { asking }
+        if (conversations != null) conversations.toggleHistory() else {
+            historyExpanded = !historyExpanded
+            fitWorkspace()
+            onHistory()
+        }
     })
     private val settingsButton = compact(button(tr("设置"), ButtonStyle.TEXT, onSettings))
         .apply { contentDescription = tr("翻译设置 · 将离开当前输入目标") }
@@ -315,7 +319,12 @@ internal class ClipTranslatePage(
         onAsking?.invoke(on)
     }
 
-    fun scrollToEnd() = scroll.post { scroll.smoothScrollTo(0, content.height) }
+    /** The conversation or its history list changed: relabel the history button and bring the news into view. */
+    fun askChanged() {
+        fitHeader()
+        val top = ask?.showingHistory == true
+        scroll.post { scroll.smoothScrollTo(0, if (top) 0 else content.height) }
+    }
 
     // --- Source ---------------------------------------------------------------
 
@@ -470,7 +479,7 @@ internal class ClipTranslatePage(
     private val footer = LinearLayout(context)
 
     val ask: ClipAskView? = askHost?.let { host ->
-        ClipAskView(context, askTurns, colors, tr,
+        ClipAskView(context, askConversation, colors, tr,
             { label, click -> compact(button(label, ButtonStyle.TEXT, click)) },
             { label, click -> button(label, ButtonStyle.PRIMARY, click) }, host).apply { view.visibility = View.GONE }
     }
@@ -640,8 +649,9 @@ internal class ClipTranslatePage(
         setIfChanged(sourceField, tr(if (translating) "输入或粘贴要翻译的原文" else "输入或粘贴要处理的文字"), hint = true)
         ViewCompat.setAccessibilityPaneTitle(view, tr(action.label))
         back.contentDescription = tr(if (inHistory) "返回翻译详情" else "返回列表")
-        historyButton.visibility = if (inHistory || asking) View.GONE else View.VISIBLE
-        historyButton.text = tr(if (historyExpanded) "收起历史记录" else "历史记录")
+        historyButton.visibility = if (inHistory) View.GONE else View.VISIBLE
+        val expanded = if (asking) ask?.showingHistory == true else historyExpanded
+        setIfChanged(historyButton, tr(if (expanded) "收起历史记录" else "历史记录"))
     }
 
     private fun hasHardwareKeyboard(): Boolean {

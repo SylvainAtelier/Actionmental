@@ -125,6 +125,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import com.actionmental.platform.MiniMaxTranslator
 import com.actionmental.data.TranslationHistoryStore
+import com.actionmental.data.AskHistoryStore
 import com.actionmental.core.translate.TranslationResult
 import com.actionmental.core.translate.TranslationRequest
 import com.actionmental.core.translate.TextAction
@@ -207,6 +208,7 @@ class AppGraph private constructor(context: Context) {
     }
 
     val translationHistoryStore = TranslationHistoryStore(appContext)
+    private val askHistoryStore = AskHistoryStore(appContext)
     val shortcutRepository = ShortcutRepository(appStore, scope)
     val rotationRuleRepository = RotationRuleRepository(appStore, scope)
     val orientationCompatRepository = OrientationCompatRepository(appStore, scope)
@@ -578,6 +580,10 @@ class AppGraph private constructor(context: Context) {
                 .putExtra(MainActivity.EXTRA_TRANSLATION_SETTINGS, true))
         },
         onAsk = miniMaxTranslator::ask,
+        askHistory = askHistoryStore::recent,
+        onSaveConversation = askHistoryStore::save,
+        onDeleteConversation = askHistoryStore::delete,
+        onClearConversations = askHistoryStore::clear,
         guardState = clipGuard.state,
         onOpenGuard = {
             appContext.startActivity(Intent(appContext, MainActivity::class.java)

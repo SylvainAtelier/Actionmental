@@ -5,9 +5,6 @@ import com.actionmental.core.translate.TranslationHistoryEntry
 import com.actionmental.core.translate.TranslationRequest
 import com.actionmental.core.translate.TranslationResult
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,18 +87,7 @@ class TranslationHistoryStore internal constructor(private val file: File) {
     }
 
     private fun save(snapshot: Snapshot) {
-        val directory = file.absoluteFile.parentFile!!
-        check(directory.isDirectory || directory.mkdirs()) { "Cannot create translation history directory" }
-        val temporary = File.createTempFile("translation-history-", ".tmp", directory)
-        try {
-            FileOutputStream(temporary).use { output ->
-                output.write(json.encodeToString(Snapshot.serializer(), snapshot).toByteArray(Charsets.UTF_8))
-                output.fd.sync()
-            }
-            Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            _version.value += 1
-        } finally {
-            temporary.delete()
-        }
+        file.writeAtomically(json.encodeToString(Snapshot.serializer(), snapshot))
+        _version.value += 1
     }
 }

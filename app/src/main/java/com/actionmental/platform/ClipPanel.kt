@@ -74,6 +74,7 @@ import com.actionmental.core.translate.TranslationRequest
 import com.actionmental.core.translate.TextAction
 import com.actionmental.core.translate.TranslationResult
 import com.actionmental.core.translate.TranslationHistoryEntry
+import com.actionmental.core.translate.AskConversation
 import com.actionmental.core.translate.AskRequest
 import com.actionmental.core.translate.AskTurn
 import kotlinx.coroutines.flow.StateFlow
@@ -154,6 +155,10 @@ class ClipPanel(
     /** No captured field: write into whatever has input focus now, or copy and say so. */
     private val onInsertFocused: suspend (String) -> Unit = {},
     private val onAsk: suspend (AskRequest) -> TranslationResult = { error("Asking is not configured") },
+    private val askHistory: suspend () -> List<AskConversation> = { emptyList() },
+    private val onSaveConversation: suspend (AskConversation) -> Unit = {},
+    private val onDeleteConversation: suspend (Long) -> Unit = {},
+    private val onClearConversations: suspend () -> Unit = {},
     /** null hides the clipboard-guard chip. */
     private val guardState: StateFlow<ClipGuard.State>? = null,
     /** Panel already closed: open the app's clipboard-guard settings. */
@@ -252,8 +257,8 @@ class ClipPanel(
     private var translationDraft: ClipTranslatePage? = null
     private var translationJob: Job? = null
     private var translationRequest = 0L
-    /** The conversation outlives the page and the panel, like [speechDraft]; only the process ending clears it. */
-    private var askTurns: List<AskTurn> = emptyList()
+    /** The open conversation outlives the page and the panel, like [speechDraft]; the history keeps it on disk. */
+    private var askConversation: AskConversation? = null
     private var askMode = false
     private var askJob: Job? = null
     private var askRequest = 0L
@@ -1170,7 +1175,7 @@ class ClipPanel(
                         leaveTranslation()
                         openSpeech(source, autoStart = true)
                     }
-                }), askHost = askHost(), askTurns = askTurns)
+                }), askHost = askHost(), askConversation = askConversation)
             translationPage = page
             translationDraft = page
             if (askMode) page.setAsking(true)
@@ -1231,7 +1236,14 @@ class ClipPanel(
         }
         override fun copy(text: String) = copyText(text)
         override fun insert(text: String) { translationPage?.let { insertTranslation(it, text) } }
-        override fun saved(turns: List<AskTurn>) { askTurns = turns }
+        override fun saved(conversation: AskConversation) {
+            askConversation = conversation
+            askStore("Save conversation") { onSaveConversation(conversation) }
+        }
+        override fun switched(conversation: AskConversation?) { askConversation = conversation }
+        override fun loadHistory() = loadAskHistory()
+        override fun delete(id: Long) = askStore("Delete conversation", reload = true) { onDeleteConversation(id) }
+        override fun clearHistory() = askStore("Clear conversations", reload = true) { onClearConversations() }
         override fun focus(field: EditText, focused: Boolean) {
             val page = translationPage ?: return
             if (focused && !page.inserting) {
@@ -1240,7 +1252,7 @@ class ClipPanel(
                 showKeyboard(field)
             } else if (!focused) field.post { if (!page.editing) returnTranslationInput(page) }
         }
-        override fun changed() { translationPage?.scrollToEnd() }
+        override fun changed() { translationPage?.askChanged() }
     }
 
     private fun sendAsk(history: List<AskTurn>, question: String) {
@@ -1269,6 +1281,36 @@ class ClipPanel(
         }
     }
 
+    private fun loadAskHistory() {
+        scope.launch {
+            val list = try { askHistory() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { onError("Load conversations", error); null }
+            main.post {
+                val view = translationDraft?.ask ?: return@post
+                if (list != null) view.showHistory(list)
+                else {
+                    view.closeHistory()
+                    view.fail(translate("历史对话读取失败"))
+                }
+            }
+        }
+    }
+
+    /** Writes run off the main thread; a failed write is logged and said, never thrown into the panel. */
+    private fun askStore(what: String, reload: Boolean = false, write: suspend () -> Unit) {
+        scope.launch {
+            val ok = try { write(); true }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { onError(what, error); false }
+            main.post {
+                val view = translationDraft?.ask ?: return@post
+                if (!ok) view.fail(translate("历史对话保存失败，当前对话仍在"))
+                if (reload) loadAskHistory()
+            }
+        }
+    }
+
     private fun cancelAsk() {
         askRequest++
         askJob?.cancel()
@@ -1281,7 +1323,8 @@ class ClipPanel(
         when (key) {
             TranslationPanelKey.Confirm -> if (e.repeatCount == 0) ask.submit()
             TranslationPanelKey.Escape -> if (e.repeatCount == 0) {
-                if (ask.loading && !(translationInputBorrowed && imeVisible())) {
+                if (ask.showingHistory && !(translationInputBorrowed && imeVisible())) ask.closeHistory()
+                else if (ask.loading && !(translationInputBorrowed && imeVisible())) {
                     cancelAsk()
                     ask.fail(translate("已停止，问题已放回输入框"))
                 } else escapeTranslation()

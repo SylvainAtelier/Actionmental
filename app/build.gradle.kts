@@ -160,6 +160,10 @@ dependencies {
     // 自带 Conscrypt：libadb 配对要用 TLS 的 exportKeyingMaterial，系统内置那份是隐藏 API，
     // targetSdk 36 下反射不到；只要类路径上有 org.conscrypt.OpenSSLProvider 它就改用这份。
     implementation(libs.conscrypt.android)
+    // Markdown in the clipboard panel's Q&A answers (TextView spans, no WebView).
+    implementation(libs.markwon.core)
+    implementation(libs.markwon.strikethrough)
+    implementation(libs.markwon.tables)
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation("junit:junit:4.13.2")
 }
