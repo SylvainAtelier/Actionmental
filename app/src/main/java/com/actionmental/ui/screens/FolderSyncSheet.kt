@@ -973,16 +973,17 @@ private fun SwitchRow(
 }
 
 @Composable
-private fun PasswordField(
+internal fun PasswordField(
     value: String,
     placeholder: String,
     enabled: Boolean,
     onDone: () -> Unit,
+    label: String = "密码",
     onValueChange: (String) -> Unit,
 ) {
     val c = amColors
     var visible by remember { mutableStateOf(false) }
-    AmLabel("密码")
+    AmLabel(label)
     Spacer(Modifier.height(4.dp))
     OutlinedTextField(
         value = value,

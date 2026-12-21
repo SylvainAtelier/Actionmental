@@ -22,6 +22,8 @@ enum class ActionCategory(val label: String, val code: String) {
     SHELL("Shell", "SHELL"),
     TERMUX("Termux", "TERMUX"),
     SYNC("同步", "SYNC"),
+    HTTP("API", "HTTP"),
+    SEQUENCE("编排", "SEQUENCE"),
     INPUT("输入", "INPUT"),
 }
 
@@ -350,7 +352,7 @@ sealed interface Action {
      * 本地文件夹与 NAS（SMB）共享目录的同步。
      *
      * 整份配置就在动作里，没有独立的「同步任务」实体：快捷键就是任务。
-     * 方向、同名文件怎么处理、要不要同步删除都是这条动作自己的参数；密码不在这里，见 SyncCredentials。
+     * 方向、同名文件怎么处理、要不要同步删除都是这条动作自己的参数；密码不在这里，见 SecretStore。
      */
     @Serializable
     @SerialName("sync")
@@ -364,6 +366,68 @@ sealed interface Action {
                 SyncDirection.DOWNLOAD -> "←"
                 SyncDirection.BOTH -> "⇄"
             } + " " + config.remoteLabel
+    }
+
+    /**
+     * 调用一个外部 HTTP 接口，2xx 算成功。
+     *
+     * API Key 不在这里（见 SecretStore，按 [secretKey] 存）：动作会进 DataStore 与配置导出。
+     * [auth] 决定密钥放在哪：Bearer 头、[authName] 指定的请求头，或 [authName] 指定的查询参数。
+     * [headers] 每行一条 `名称: 值`。
+     */
+    @Serializable
+    @SerialName("http")
+    data class HttpRequest(
+        val id: String,
+        val url: String,
+        val method: Method = Method.GET,
+        val headers: String = "",
+        val body: String = "",
+        val contentType: String = JSON,
+        val auth: Auth = Auth.NONE,
+        val authName: String = "",
+        val title: String = "",
+    ) : Action {
+        enum class Method {
+            GET, POST, PUT, PATCH, DELETE, HEAD;
+
+            val hasBody: Boolean get() = this == POST || this == PUT || this == PATCH || this == DELETE
+        }
+
+        enum class Auth(val label: String, val hint: String) {
+            NONE("不带密钥", "接口无需认证"),
+            BEARER("Bearer", "Authorization: Bearer <密钥>"),
+            HEADER("请求头", "密钥放进自定义请求头，如 X-API-Key"),
+            QUERY("查询参数", "密钥追加到网址，如 ?api_key=<密钥>"),
+        }
+
+        val secretKey: String get() = "http." + id
+        val host: String get() = url.substringAfter("://").substringBefore('/').substringBefore('?')
+        val displayName: String get() = title.ifBlank { host.ifBlank { url } }
+
+        override val category get() = ActionCategory.HTTP
+        // 不用 ` · ` 隔开：中文界面会丢掉后面不含汉字的那一段
+        override val label get() = "API 请求 " + displayName
+        override val technical get() = "HTTP_" + method.name
+        override val detail get() = method.name + " " + url
+
+        companion object {
+            const val JSON = "application/json"
+        }
+    }
+
+    /**
+     * 按顺序执行几个动作，一步做完（同步传完、接口返回、Termux 跑完）才走下一步，某步失败即停止。
+     * 步骤就是普通动作，不能再套编排。
+     */
+    @Serializable
+    @SerialName("sequence")
+    data class Sequence(val steps: List<Action>) : Action {
+        override val category get() = ActionCategory.SEQUENCE
+        override val label get() = "多步编排 · " + steps.size + " 个步骤"
+        override val technical get() = "SEQUENCE · " + steps.size
+        override val detail get() = steps.joinToString(" → ") { it.label }
+        override val requiresPrivilege get() = steps.any { it.requiresPrivilege }
     }
 
     /** 高级动作：必须由用户逐条明确配置命令内容（PRD 26）。 */
@@ -412,6 +476,8 @@ object ActionCatalog {
     const val GROUP_SHELL = "shell"
     const val GROUP_TERMUX = "termux"
     const val GROUP_SYNC = "sync"
+    const val GROUP_HTTP = "http"
+    const val GROUP_SEQUENCE = "sequence"
     const val GROUP_ADB_TCPIP = "adb_tcpip"
     const val GROUP_SEND_KEY = "send_key"
     const val GROUP_SYMBOL = "symbol"
@@ -450,9 +516,30 @@ object ActionCatalog {
         Group(GROUP_APP, "启动应用", "LAUNCH APP", "先选应用，再选入口", direct = true),
         Group(GROUP_URL, "打开链接", "OPEN URL", "用默认浏览器打开网址", direct = true),
         Group(GROUP_SYNC, "文件夹同步", "FOLDER SYNC", "本地文件夹与 NAS（SMB）互相同步", direct = true),
+        Group(GROUP_HTTP, "API 请求", "HTTP REQUEST", "GET、POST 等调用外部接口，可带 API Key", direct = true),
+        Group(GROUP_SEQUENCE, "多步编排", "SEQUENCE", "按顺序执行多个动作，如同步完再调用 API", direct = true),
         Group(GROUP_TERMUX, "Termux 命令", "TERMUX", "在 Termux 里执行，完成后通知结果", direct = true),
         Group(GROUP_SHELL, "Shell 命令", "SHELL", "逐条明确配置，不做通用包装", direct = true),
     )
+
+    /** 动作归哪个一级项：编辑已有动作时据此直接打开它的表单，或展开它所在的二级菜单。 */
+    fun groupOf(action: Action): Group? {
+        val direct = when (action) {
+            is Action.LaunchApp -> GROUP_APP
+            is Action.OpenUrl -> GROUP_URL
+            is Action.Shell -> GROUP_SHELL
+            is Action.Termux -> GROUP_TERMUX
+            is Action.FolderSync -> GROUP_SYNC
+            is Action.HttpRequest -> GROUP_HTTP
+            is Action.Sequence -> GROUP_SEQUENCE
+            is Action.AdbTcpip -> GROUP_ADB_TCPIP
+            is Action.TypeSymbol -> GROUP_SYMBOL
+            is Action.SendKey -> GROUP_SEND_KEY.takeIf { action != Action.SendKey.GBOARD_VOICE }
+            else -> null
+        }
+        return groups.firstOrNull { it.id == direct }
+            ?: groups.firstOrNull { group -> group.actions.any { it::class == action::class } }
+    }
 
     /** 有固定清单的内置动作，引导页与测试用。 */
     val builtIn: List<Action> = groups.flatMap { it.actions }

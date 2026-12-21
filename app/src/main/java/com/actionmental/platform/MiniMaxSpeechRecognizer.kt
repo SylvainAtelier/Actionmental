@@ -1,7 +1,6 @@
 package com.actionmental.platform
 
 import android.content.Context
-import com.actionmental.platform.sync.SyncCredentials
 import java.io.File
 import java.io.InputStream
 import java.io.InterruptedIOException
@@ -43,8 +42,8 @@ class MiniMaxSpeechRecognizer internal constructor(
     private val timeoutMs: Long = MAX_TIMEOUT_MS,
     private val dedicatedPresent: () -> Boolean = tokenPresent,
 ) {
-    constructor(context: Context) : this(SyncCredentials(context))
-    private constructor(credentials: SyncCredentials) : this(
+    constructor(context: Context) : this(SecretStore(context))
+    private constructor(credentials: SecretStore) : this(
         { loadStoredToken(credentials::has, credentials::load) },
         { credentials.save(TOKEN_KEY, it) },
         { credentials.remove(TOKEN_KEY) },

@@ -3,10 +3,13 @@ package com.actionmental.core.action
 /** 动作执行结果。系统不得静默失败（PRD 25 / 35.14）。 */
 sealed interface ActionResult {
 
-    /** [copied] 是这一次写进剪贴板的原文，触发提示要原样显示它，不从 [detail] 里反解。 */
-    data class Ok(val detail: String = "", val copied: String? = null) : ActionResult
+    /**
+     * [copied] 是这一次写进剪贴板的原文，触发提示要原样显示它，不从 [detail] 里反解。
+     * [output] 是目标自己回的原话（接口响应体、命令输出），等宽显示，不翻译。
+     */
+    data class Ok(val detail: String = "", val copied: String? = null, val output: String? = null) : ActionResult
 
-    data class Failed(val reason: Reason, val detail: String = "") : ActionResult
+    data class Failed(val reason: Reason, val detail: String = "", val output: String? = null) : ActionResult
 
     enum class Reason(val message: String) {
         SHIZUKU_NOT_INSTALLED("Shizuku 未安装"),
@@ -36,6 +39,11 @@ sealed interface ActionResult {
         KEYBOARD_HIDDEN("输入法键盘没有弹出来"),
         VOICE_KEY_NOT_FOUND("输入法键盘上没找到语音键"),
         NO_VOICE_IME("没有启用语音输入法 · 如 Google 语音输入"),
+        HTTP_INVALID("请求还没配置完整 · 网址须以 http:// 或 https:// 开头"),
+        HTTP_NO_KEY("没有保存 API Key · 请在动作里重新输入"),
+        HTTP_STATUS("接口返回错误"),
+        HTTP_NETWORK("请求没有发出去"),
+        SEQUENCE_RUNNING("这组编排正在进行"),
         EXECUTION_FAILED("执行失败"),
     }
 

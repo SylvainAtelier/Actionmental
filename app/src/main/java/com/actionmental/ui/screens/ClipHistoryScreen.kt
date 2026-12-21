@@ -173,6 +173,8 @@ fun ClipHistoryScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             }
         }
 
+        item { ClipGuardCard(vm) }
+
         item { PickKeysCard(settings.clipPickKeys, vm::setClipPickKeys) }
 
         item {

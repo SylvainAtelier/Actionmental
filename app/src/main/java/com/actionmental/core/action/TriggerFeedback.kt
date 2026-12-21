@@ -143,7 +143,33 @@ data class TriggerFeedback(
         fun starting(action: Action, translate: (String) -> String): TriggerFeedback? = when (action) {
             is Action.AdbTcpip -> TriggerFeedback(translate(action.label), pending = true)
             is Action.FolderSync -> syncing(action.config, SyncProgress(), 0, translate)
+            is Action.HttpRequest -> TriggerFeedback(action.displayName, value = action.method.name, pending = true)
             else -> null
+        }
+
+        /** 编排走到第 [index] 步（从 0 数）：同一枚胶囊转着，标题是这一步，右边是第几步。 */
+        fun step(index: Int, total: Int, step: Action, translate: (String) -> String): TriggerFeedback =
+            TriggerFeedback(
+                translate(step.label),
+                value = translate("步骤") + " " + (index + 1) + "/" + total,
+                pending = true,
+            )
+
+        /** 接口与编排的结果卡：结论靠右，响应体等宽排在下面，原样给，不过 [translate]。 */
+        private fun outcome(title: String, result: ActionResult, translate: (String) -> String) = when (result) {
+            is ActionResult.Ok -> TriggerFeedback(
+                title,
+                succeeded = true,
+                meta = result.detail.ifBlank { null }?.let(translate),
+                output = result.output?.let { TermuxOutcome.tail(it, OUTPUT_LINES, OUTPUT_CHARS) },
+            )
+            is ActionResult.Failed -> TriggerFeedback(
+                title,
+                value = translate(result.reason.message),
+                failed = true,
+                meta = result.detail.ifBlank { null }?.let(translate),
+                output = result.output?.let { TermuxOutcome.tail(it, OUTPUT_LINES, OUTPUT_CHARS) },
+            )
         }
 
         /** 其余动作返回 null，不提示。[translate] 把文案换成界面语言。 */
@@ -210,6 +236,8 @@ data class TriggerFeedback(
                         output = result.detail.ifBlank { null }?.let(translate),
                     )
                 }
+                is Action.HttpRequest -> outcome(action.displayName, result, translate)
+                is Action.Sequence -> outcome(translate("多步编排"), result, translate)
                 // 面板本身就是反馈；只有没开出来时要说清为什么
                 is Action.ClipboardHistory -> (result as? ActionResult.Failed)?.let {
                     TriggerFeedback(translate(action.label), value = translate(it.message), failed = true)

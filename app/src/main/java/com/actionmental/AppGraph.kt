@@ -64,6 +64,7 @@ import com.actionmental.platform.AccessibilityBridge
 import com.actionmental.platform.AppCatalog
 import com.actionmental.platform.ClipBubble
 import com.actionmental.platform.ClipCapture
+import com.actionmental.platform.ClipGuard
 import com.actionmental.platform.ClipPanel
 import com.actionmental.platform.MiniMaxSpeechRecognizer
 import com.actionmental.platform.SpeechCommand
@@ -88,9 +89,10 @@ import com.actionmental.platform.SettingsFirstBackend
 import com.actionmental.platform.SettingsReader
 import com.actionmental.platform.SystemSettingsAccess
 import com.actionmental.platform.TermuxBackend
+import com.actionmental.platform.HttpBackend
 import com.actionmental.platform.TriggerHud
 import com.actionmental.platform.sync.SyncBackend
-import com.actionmental.platform.sync.SyncCredentials
+import com.actionmental.platform.SecretStore
 import com.actionmental.platform.VoiceInputBackend
 import com.actionmental.platform.WirelessDebugBackend
 import com.actionmental.platform.adb.AdbTcpipBackend
@@ -233,11 +235,13 @@ class AppGraph private constructor(context: Context) {
     val termux = TermuxBackend(context, translate = { text ->
         AppTranslations.translate(text, settingsRepository.settings.value.language)
     })
+    private val secretStore = SecretStore(context)
     val syncBackend = SyncBackend(
         context,
-        SyncCredentials(context),
+        secretStore,
         translate = { text -> AppTranslations.translate(text, settingsRepository.settings.value.language) },
     )
+    val httpBackend = HttpBackend(secretStore)
     val appCatalog = AppCatalog(
         packages = packages,
         scope = scope,
@@ -451,6 +455,26 @@ class AppGraph private constructor(context: Context) {
     val clipCapture = ClipCapture(scope, shizuku, clipRecorder, onEvent = { warn, message, detail ->
         if (warn) eventLog.warn("clip", message, detail) else eventLog.debug("clip", message, detail)
     })
+    /** 剪贴板读取屏障：规则在 ClipGuardPolicy，这里只接线。 */
+    val clipGuard: ClipGuard = ClipGuard(
+        context = appContext,
+        scope = scope,
+        shizuku = shizuku,
+        managed = { settingsRepository.settings.value.clipGuardManaged },
+        saveManaged = { set -> settingsRepository.update { it.copy(clipGuardManaged = set) } },
+        focusedPackage = { accessibility.focusedEditorPackage() ?: accessibility.foregroundPackage.value },
+        onNotice = { pkg ->
+            clipBubble.notice(packages.iconOf(pkg), translate("已拦截读取剪贴板") + " · " + packages.labelOf(pkg)) {
+                clipGuard.markSeen()
+                appContext.startActivity(Intent(appContext, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(MainActivity.EXTRA_CLIPBOARD, true))
+            }
+        },
+        onEvent = { warn, message, detail ->
+            if (warn) eventLog.warn("clip", message, detail) else eventLog.debug("clip", message, detail)
+        },
+    )
     private val clipPanel = ClipPanel(
         serviceProvider = accessibility::boundService,
         pipeline = pipeline,
@@ -581,10 +605,11 @@ class AppGraph private constructor(context: Context) {
      * 常驻屏幕边缘的剪贴板按钮。点它和按快捷键是同一个入口；
      * 唤不出来（比如锁着屏）时同样用触发提示说清原因，不静默。
      */
-    private val clipBubble = ClipBubble(
+    private val clipBubble: ClipBubble = ClipBubble(
         serviceProvider = accessibility::boundService,
         position = { settingsRepository.settings.value.let { it.clipBubbleOnRight to it.clipBubbleY } },
         onTap = {
+            clipGuard.markSeen()
             scope.launch {
                 val result = clipPanel.toggle()
                 if (result is ActionResult.Failed) {
@@ -598,6 +623,8 @@ class AppGraph private constructor(context: Context) {
         dark = ::overlayDark,
         accent = { settingsRepository.settings.value.accent },
         description = { translate("打开剪贴板历史") },
+        guardCountDescription = { n -> translate("已拦截读取剪贴板") + " " + n },
+        guardBrokenDescription = { translate("剪贴板屏障无法放行粘贴") },
         onError = { what, error -> eventLog.error("clip", what + " 出错", error) },
     )
 
@@ -736,6 +763,7 @@ class AppGraph private constructor(context: Context) {
         wirelessDebug = wirelessDebug,
         termux = termux,
         sync = syncBackend,
+        http = httpBackend,
         adbTcpip = adbTcpip,
         voiceInput = voiceInput,
         keyChord = keyChord,
@@ -743,6 +771,9 @@ class AppGraph private constructor(context: Context) {
         toggleClipboardHistory = clipPanel::toggle,
         speechToText = ::speechShortcut,
         privileged = { actionBackend },
+        onStep = { index, total, step ->
+            if (settingsRepository.settings.value.triggerHud) triggerHud.show(TriggerFeedback.step(index, total, step, ::translate))
+        },
     )
 
     /** 面板长按菜单里的「复制到剪贴板」：只放回系统剪贴板，等用户自己去粘贴。 */
@@ -1411,6 +1442,14 @@ class AppGraph private constructor(context: Context) {
                 .distinctUntilChanged()
                 .collect { visible -> if (visible) clipBubble.show() else clipBubble.hide() }
         }
+        clipGuard.start(
+            settings = settingsRepository.settings.map { it.clipGuard to it.clipGuardAllowed }.distinctUntilChanged(),
+            bound = shizuku.status.map { it.usable && it.serviceBound }.distinctUntilChanged(),
+        )
+        scope.launch {
+            clipGuard.state.map { it.unseen to it.degraded }.distinctUntilChanged()
+                .collect { (unseen, degraded) -> clipBubble.guard(unseen, degraded) }
+        }
         // 在应用里换深浅色或强调色时系统配置不变，按钮不会自己换色
         scope.launch {
             settingsRepository.settings.map { it.theme to it.accent }
@@ -1426,9 +1465,11 @@ class AppGraph private constructor(context: Context) {
 
         // 唯一的快捷键触发点
         pipeline.onTrigger = { combo, device ->
-            val shortcut = matcher.match(combo, device, accessibility.foregroundPackage.value)
+            val foreground = accessibility.foregroundPackage.value
+            val shortcut = matcher.match(combo, device, foreground)
             if (shortcut == null) {
-                false
+                // 没绑快捷键的粘贴键：屏障开着时由它先放行再补发
+                clipGuard.interceptPaste(combo, foreground)
             } else {
                 pipeline.trace(KeyTrace.Kind.MATCH, combo.toString(), shortcut.action.technical)
                 runShortcut(shortcut, fromDesktop = false)
@@ -1948,6 +1989,7 @@ class AppGraph private constructor(context: Context) {
      */
     fun onTermuxResult(intent: android.content.Intent) {
         val (name, outcome) = termux.parse(intent)
+        termux.resolve(intent, outcome)
         val command = intent.getStringExtra(TermuxBackend.EXTRA_COMMAND).orEmpty()
         val summary = outcome.summary { it }
         if (outcome.succeeded) {

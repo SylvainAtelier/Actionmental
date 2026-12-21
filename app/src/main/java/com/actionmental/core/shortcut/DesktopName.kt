@@ -21,7 +21,8 @@ object DesktopName {
 
     fun isBuiltIn(action: Action): Boolean =
         action !is Action.LaunchApp && action !is Action.OpenUrl && action !is Action.Termux && action !is Action.Shell &&
-            action !is Action.FolderSync && action !is Action.SendKey && action !is Action.TypeSymbol
+            action !is Action.FolderSync && action !is Action.SendKey && action !is Action.TypeSymbol &&
+            action !is Action.HttpRequest
 
     fun of(action: Action): String = when (action) {
         is Action.LaunchApp -> action.appLabel
@@ -31,6 +32,8 @@ object DesktopName {
         is Action.FolderSync -> action.config.displayName
         is Action.SendKey -> action.title.ifBlank { action.combo.toString() }
         is Action.TypeSymbol -> action.display
+        is Action.HttpRequest -> action.displayName
+        is Action.Sequence -> "多步编排"
         else -> action.label
     }
 

@@ -490,6 +490,39 @@ class ShizukuManager(
         }
     }
 
+    // --- 剪贴板读取闸门 ----------------------------------------------------
+
+    suspend fun setClipboardReads(apps: Map<String, Int>, allow: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        if (apps.isEmpty()) return@withContext Result.success(Unit)
+        val packages = apps.keys.toTypedArray()
+        withService { it.setClipboardReads(packages, IntArray(packages.size) { i -> apps.getValue(packages[i]) }, allow) }
+            .mapCatching { error -> if (error.isNotEmpty()) throw IllegalStateException(error) }
+    }
+
+    suspend fun allowClipboardReadFor(packageName: String, uid: Int, windowMs: Long): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            withService { it.allowClipboardReadFor(packageName, uid, windowMs) }
+                .mapCatching { error -> if (error.isNotEmpty()) throw IllegalStateException(error) }
+        }
+
+    /** 包名 → AppOpsManager.MODE_*，读不到的不在结果里。 */
+    suspend fun clipboardReadModes(apps: Map<String, Int>): Result<Map<String, Int>> = withContext(Dispatchers.IO) {
+        if (apps.isEmpty()) return@withContext Result.success(emptyMap())
+        val packages = apps.keys.toTypedArray()
+        withService { it.clipboardReadModes(packages, IntArray(packages.size) { i -> apps.getValue(packages[i]) }) }
+            .map { modes -> packages.indices.filter { modes[it] >= 0 }.associate { packages[it] to modes[it] } }
+    }
+
+    suspend fun watchClipboardReads(sink: IClipReadSink): Result<Unit> = withContext(Dispatchers.IO) {
+        withService { it.watchClipboardReads(sink) }
+            .mapCatching { error -> if (error.isNotEmpty()) throw IllegalStateException(error) }
+    }
+
+    suspend fun unwatchClipboardReads() = withContext(Dispatchers.IO) {
+        service?.let { runCatching { it.unwatchClipboardReads() } }
+        Unit
+    }
+
     // --- 无线调试配对 ------------------------------------------------------
     //
     // 也不经 LoggingBackend：配对码就是这台设备 adbd 的一把钥匙，不能落进 shell 日志。

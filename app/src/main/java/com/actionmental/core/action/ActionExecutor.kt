@@ -7,6 +7,7 @@ import com.actionmental.core.rotation.RotationController
 import com.actionmental.platform.AccessibilityBridge
 import com.actionmental.platform.AudioBackend
 import com.actionmental.platform.ClipboardWriter
+import com.actionmental.platform.HttpBackend
 import com.actionmental.platform.KeyChordSender
 import com.actionmental.platform.PackageBackend
 import com.actionmental.platform.PrivilegedBackend
@@ -17,6 +18,7 @@ import com.actionmental.platform.WirelessDebugBackend
 import com.actionmental.platform.adb.AdbTcpipBackend
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 唯一的动作执行层（PRD 3.3 / 35.5）。
@@ -34,6 +36,7 @@ class ActionExecutor(
     private val wirelessDebug: WirelessDebugBackend,
     private val termux: TermuxBackend,
     private val sync: SyncBackend,
+    private val http: HttpBackend,
     private val adbTcpip: AdbTcpipBackend,
     private val voiceInput: VoiceInputBackend,
     private val keyChord: KeyChordSender,
@@ -43,7 +46,12 @@ class ActionExecutor(
     /** Opens the visible recording page, or finishes the recording already running there. */
     private val speechToText: suspend () -> ActionResult,
     private val privileged: () -> PrivilegedBackend,
+    /** 编排开始执行第 index 步（从 0 数）时回调，用来挂进度提示。 */
+    private val onStep: (index: Int, total: Int, step: Action) -> Unit,
 ) {
+
+    /** 正在跑的编排：同一组再按一次直接拒绝，而不是并行再来一遍。 */
+    private val runningSequences = ConcurrentHashMap.newKeySet<Action.Sequence>()
 
     suspend fun execute(action: Action): ActionResult = when (action) {
         is Action.Navigation -> navigate(action.target)
@@ -75,7 +83,25 @@ class ActionExecutor(
         is Action.TypeSymbol -> typeSymbol(action.text)
         is Action.Termux -> termux.run(action, privileged())
         is Action.FolderSync -> sync.start(action.config)
+        is Action.HttpRequest -> http.call(action)
+        is Action.Sequence -> sequence(action)
         is Action.Shell -> shell(action.command)
+    }
+
+    private suspend fun sequence(action: Action.Sequence): ActionResult {
+        if (!runningSequences.add(action)) return ActionResult.Failed(ActionResult.Reason.SEQUENCE_RUNNING)
+        return try {
+            runSteps(action.steps, onStep, ::complete)
+        } finally {
+            runningSequences.remove(action)
+        }
+    }
+
+    /** 和 [execute] 不同，动作的效果结束了才返回：编排的下一步可能依赖它。 */
+    private suspend fun complete(step: Action): ActionResult = when (step) {
+        is Action.FolderSync -> sync.run(step.config)
+        is Action.Termux -> if (step.background) termux.runToEnd(step, privileged()) else execute(step)
+        else -> execute(step)
     }
 
     /**
@@ -240,5 +266,25 @@ class ActionExecutor(
             },
             onFailure = { ActionResult.Failed(ActionResult.Reason.EXECUTION_FAILED, it.message.orEmpty()) },
         )
+    }
+
+    companion object {
+        /** 逐步执行，第一步失败就停；失败结果带上是第几步，成功结果保留最后一步的输出（如接口响应）。 */
+        internal suspend fun runSteps(
+            steps: List<Action>,
+            onStep: (Int, Int, Action) -> Unit,
+            complete: suspend (Action) -> ActionResult,
+        ): ActionResult {
+            var last: ActionResult = ActionResult.OK
+            steps.forEachIndexed { index, step ->
+                onStep(index, steps.size, step)
+                last = complete(step)
+                (last as? ActionResult.Failed)?.let { failed ->
+                    val where = "步骤 " + (index + 1) + "/" + steps.size + " · " + step.label
+                    return failed.copy(detail = listOf(where, failed.detail).filter { it.isNotBlank() }.joinToString(" · "))
+                }
+            }
+            return ActionResult.Ok("步骤 " + steps.size + "/" + steps.size + " · 全部完成", output = (last as? ActionResult.Ok)?.output)
+        }
     }
 }

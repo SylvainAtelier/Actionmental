@@ -2,7 +2,7 @@ package com.actionmental.ui
 
 import android.os.Bundle
 import android.content.Intent
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -15,13 +15,19 @@ import com.actionmental.ui.theme.ActionmentalTheme
 
 class MainActivity : ComponentActivity() {
 
-    private var settingsRequest by mutableIntStateOf(0)
+    /** 从浮层跳进来要去的页；序号让同一页的第二次跳转也能触发。 */
+    private var navigation by mutableStateOf<Pair<Destination, Int>?>(null)
 
     private fun consumeNavigation(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_TRANSLATION_SETTINGS, false) == true) {
-            intent.removeExtra(EXTRA_TRANSLATION_SETTINGS)
-            settingsRequest++
+        if (intent == null) return
+        val target = when {
+            intent.getBooleanExtra(EXTRA_TRANSLATION_SETTINGS, false) -> Destination.SETTINGS
+            intent.getBooleanExtra(EXTRA_CLIPBOARD, false) -> Destination.CLIPBOARD
+            else -> return
         }
+        intent.removeExtra(EXTRA_TRANSLATION_SETTINGS)
+        intent.removeExtra(EXTRA_CLIPBOARD)
+        navigation = target to (navigation?.second ?: 0) + 1
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -38,7 +44,7 @@ class MainActivity : ComponentActivity() {
             val vm: AppViewModel = viewModel()
             val settings by vm.settings.collectAsStateWithLifecycle()
             ActionmentalTheme(theme = settings.theme, language = settings.language, accent = settings.accent) {
-                AppRoot(vm, settingsRequest)
+                AppRoot(vm, navigation)
             }
         }
     }
@@ -62,5 +68,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_TRANSLATION_SETTINGS = "translation_settings"
+        const val EXTRA_CLIPBOARD = "clipboard"
     }
 }

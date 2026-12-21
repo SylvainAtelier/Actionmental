@@ -119,6 +119,15 @@ data class UserSettings(
     /** 按钮贴在哪一侧，以及竖直位置（可用高度的比例，0 顶、1 底）。拖动松手后记下。 */
     val clipBubbleOnRight: Boolean = true,
     val clipBubbleY: Float = 0.6f,
+    /**
+     * 剪贴板读取屏障：第三方应用一律读不到剪贴板，只有用户按 Ctrl + V 这类粘贴键时临时放行那一个应用。
+     * 默认关闭：它改的是系统里每个应用的权限，必须由用户明确打开。
+     */
+    val clipGuard: Boolean = false,
+    /** 用户放行、不受屏障约束的应用（按包名）。 */
+    val clipGuardAllowed: Set<String> = emptySet(),
+    /** 由屏障改成「拒绝读取」的应用。关掉屏障时只恢复这些，用户自己拒掉的不动。 */
+    val clipGuardManaged: Set<String> = emptySet(),
     /** 面板里直选第几条用哪组键。默认 Ctrl + 数字；光按数字永远是搜索。 */
     val clipPickKeys: com.actionmental.core.clip.PickKeys = com.actionmental.core.clip.PickKeys.CTRL_DIGITS,
     /**

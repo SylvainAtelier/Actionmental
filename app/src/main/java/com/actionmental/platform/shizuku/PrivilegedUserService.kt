@@ -10,7 +10,8 @@ import java.io.BufferedReader
 /**
  * 运行在 Shizuku 授予的 shell 进程中的特权服务。
  *
- * 只提供几种受控能力：执行一条命令、注入按键、以 shell 身份读写与监听剪贴板、主进程死后把它拉起。
+ * 只提供几种受控能力：执行一条命令、注入按键、以 shell 身份读写与监听剪贴板、
+ * 按应用拦下剪贴板读取、主进程死后把它拉起。
  * 业务逻辑一律不放在这里（PRD 21 · PrivilegedService）。
  *
  * 以 daemon 方式运行：主进程被杀时它留着，既负责拉起（[AppGuardian]），重启后的主进程也省掉重建它的 1–3 秒。
@@ -165,6 +166,52 @@ class PrivilegedUserService : IPrivilegedService.Stub() {
         ""
     } catch (t: Throwable) {
         describe(t)
+    }
+
+    // --- 剪贴板读取闸门 ----------------------------------------------------
+
+    private val appOps by lazy { ShellAppOps() }
+
+    override fun setClipboardReads(packages: Array<String>, uids: IntArray, allow: Boolean): String {
+        if (packages.size != uids.size) return "应用列表不完整"
+        val mode = if (allow) ShellAppOps.MODE_DEFAULT else ShellAppOps.MODE_IGNORED
+        var error = ""
+        packages.forEachIndexed { i, pkg ->
+            try {
+                appOps.setMode(uids[i], pkg, mode)
+            } catch (t: Throwable) {
+                if (error.isEmpty()) error = pkg + " · " + describe(t)
+            }
+        }
+        return error
+    }
+
+    override fun allowClipboardReadFor(packageName: String, uid: Int, windowMs: Long): String = try {
+        appOps.allowFor(uid, packageName, windowMs)
+        ""
+    } catch (t: Throwable) {
+        describe(t)
+    }
+
+    override fun clipboardReadModes(packages: Array<String>, uids: IntArray): IntArray =
+        IntArray(packages.size) { i -> runCatching { appOps.mode(uids[i], packages[i]) }.getOrDefault(-1) }
+
+    override fun watchClipboardReads(sink: IClipReadSink): String = try {
+        appOps.watch { pkg ->
+            try {
+                sink.onBlocked(pkg)
+            } catch (_: android.os.DeadObjectException) {
+                appOps.unwatch()
+            }
+        }
+        sink.asBinder().linkToDeath({ appOps.unwatch() }, 0)
+        ""
+    } catch (t: Throwable) {
+        describe(t)
+    }
+
+    override fun unwatchClipboardReads() {
+        runCatching { appOps.unwatch() }
     }
 
     // --- 无线调试配对 ------------------------------------------------------

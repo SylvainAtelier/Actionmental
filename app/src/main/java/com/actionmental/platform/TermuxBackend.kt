@@ -22,6 +22,9 @@ import com.actionmental.core.action.Action
 import com.actionmental.core.action.ActionResult
 import com.actionmental.core.action.TermuxOutcome
 import com.actionmental.service.TermuxResultReceiver
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -44,6 +47,9 @@ class TermuxBackend(
 ) {
 
     private val runIds = AtomicInteger(0)
+
+    /** 编排里等着结果的后台命令，按 requestCode 索引；结果广播回来时由 [resolve] 交付。 */
+    private val waiting = ConcurrentHashMap<Int, CompletableDeferred<TermuxOutcome>>()
     private val notifications = NotificationManagerCompat.from(context)
 
     fun installed(): Boolean = runCatching {
@@ -89,7 +95,11 @@ class TermuxBackend(
      * shell 不受启动管理约束，查询会在不弹界面的情况下拉起 Termux 的进程；进程活着时再发就放行了。
      * 没有 Shizuku 或拉起后仍被拦，如实报告，不假装已经发出去。
      */
-    suspend fun run(action: Action.Termux, privileged: PrivilegedBackend): ActionResult {
+    suspend fun run(
+        action: Action.Termux,
+        privileged: PrivilegedBackend,
+        runId: Int = runIds.incrementAndGet(),
+    ): ActionResult {
         if (!installed()) return ActionResult.Failed(ActionResult.Reason.TERMUX_NOT_INSTALLED)
         if (!permissionGranted()) return ActionResult.Failed(ActionResult.Reason.TERMUX_PERMISSION_DENIED)
         // 只拦「确定没有」：查不到时照发，交给 Termux 自己去试
@@ -105,7 +115,7 @@ class TermuxBackend(
             .putExtra(EXTRA_BACKGROUND, action.background)
             .putExtra(EXTRA_COMMAND_LABEL, action.displayName)
         if (action.background) {
-            intent.putExtra(EXTRA_PENDING_INTENT, resultIntent(action))
+            intent.putExtra(EXTRA_PENDING_INTENT, resultIntent(action, runId))
         } else {
             // 新开会话并切到 Termux：用户要看的就是那块终端
             intent.putExtra(EXTRA_SESSION_ACTION, "0")
@@ -133,17 +143,45 @@ class TermuxBackend(
      * requestCode 每次不同，连按两次的结果不会互相覆盖。
      * 带上发出的时刻（开机时钟，不受改系统时间影响），结果回来时算耗时。
      */
-    private fun resultIntent(action: Action.Termux): PendingIntent {
+    private fun resultIntent(action: Action.Termux, runId: Int): PendingIntent {
         val intent = Intent(context, TermuxResultReceiver::class.java)
             .putExtra(EXTRA_NAME, action.displayName)
             .putExtra(EXTRA_COMMAND, action.command)
             .putExtra(EXTRA_STARTED, SystemClock.elapsedRealtime())
+            .putExtra(EXTRA_RUN_ID, runId)
         return PendingIntent.getBroadcast(
             context,
-            runIds.incrementAndGet(),
+            runId,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
         )
+    }
+
+    /**
+     * 后台执行并等 Termux 回传结果：编排里的下一步要等命令跑完。
+     * 超过 [RESULT_TIMEOUT_MS] 不再等，报失败、停下编排；命令本身照跑，结果仍会发通知。
+     */
+    suspend fun runToEnd(action: Action.Termux, privileged: PrivilegedBackend): ActionResult {
+        val runId = runIds.incrementAndGet()
+        val done = CompletableDeferred<TermuxOutcome>().also { waiting[runId] = it }
+        try {
+            val started = run(action, privileged, runId)
+            if (started !is ActionResult.Ok) return started
+            val outcome = withTimeoutOrNull(RESULT_TIMEOUT_MS) { done.await() }
+                ?: return ActionResult.Failed(ActionResult.Reason.EXECUTION_FAILED, "等待 Termux 结果超时")
+            val output = TermuxOutcome.tail(if (outcome.succeeded) outcome.stdout else outcome.stderr.ifBlank { outcome.stdout })
+                .ifBlank { null }
+            val summary = outcome.summary { it }
+            return if (outcome.succeeded) ActionResult.Ok(summary, output = output)
+            else ActionResult.Failed(ActionResult.Reason.EXECUTION_FAILED, summary, output = output)
+        } finally {
+            waiting.remove(runId)
+        }
+    }
+
+    /** 结果广播到了：交给还在等它的 [runToEnd]（没人等就什么都不做）。 */
+    fun resolve(intent: Intent, outcome: TermuxOutcome) {
+        waiting.remove(intent.getIntExtra(EXTRA_RUN_ID, -1))?.complete(outcome)
     }
 
     /** 从回传的 Intent 里取出结果。字段缺失时按「没执行」处理，而不是当成成功。 */
@@ -265,6 +303,8 @@ class TermuxBackend(
         private const val EXTRA_NAME = "com.actionmental.termux.NAME"
         const val EXTRA_COMMAND = "com.actionmental.termux.COMMAND"
         private const val EXTRA_STARTED = "com.actionmental.termux.STARTED"
+        private const val EXTRA_RUN_ID = "com.actionmental.termux.RUN_ID"
+        private const val RESULT_TIMEOUT_MS = 30 * 60_000L
 
         const val CHANNEL_ID = "termux"
         private const val NOTIFICATION_BASE = 5000

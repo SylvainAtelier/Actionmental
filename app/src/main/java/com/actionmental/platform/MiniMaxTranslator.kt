@@ -2,7 +2,6 @@ package com.actionmental.platform
 
 import android.content.Context
 import com.actionmental.core.translate.*
-import com.actionmental.platform.sync.SyncCredentials
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -33,8 +32,8 @@ class MiniMaxTranslator internal constructor(
         URL(MODELS_ENDPOINT + query).openConnection() as HttpURLConnection
     },
 ) {
-    constructor(context: Context) : this(SyncCredentials(context))
-    private constructor(credentials: SyncCredentials) : this(
+    constructor(context: Context) : this(SecretStore(context))
+    private constructor(credentials: SecretStore) : this(
         { credentials.load(TOKEN_KEY) }, { credentials.save(TOKEN_KEY, it) },
         { credentials.remove(TOKEN_KEY) }, { credentials.has(TOKEN_KEY) },
         { URL(ENDPOINT).openConnection() as HttpURLConnection },

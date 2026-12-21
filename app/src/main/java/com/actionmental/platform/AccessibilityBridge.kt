@@ -228,6 +228,11 @@ class AccessibilityBridge(private val context: Context) {
     private var overlayEditorPackage: String? = null
     private var overlayEditorFieldId: Int? = null
 
+    /** 此刻接着输入的编辑框属于哪个应用（Android 13+，不走 binder）。分屏、小窗下比前台应用准。 */
+    fun focusedEditorPackage(): String? =
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) null
+        else runCatching { service?.inputMethod?.currentInputEditorInfo?.packageName }.getOrNull()
+
     fun onInputStarted() { _inputLive.value = true }
     fun onInputFinished() { _inputLive.value = false }
 

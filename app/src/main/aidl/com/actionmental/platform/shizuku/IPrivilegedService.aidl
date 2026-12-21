@@ -1,6 +1,7 @@
 package com.actionmental.platform.shizuku;
 
 import com.actionmental.platform.shizuku.IClipSink;
+import com.actionmental.platform.shizuku.IClipReadSink;
 
 interface IPrivilegedService {
     void destroy() = 16777114;
@@ -31,4 +32,16 @@ interface IPrivilegedService {
     void guard(IBinder client, String packageName) = 11;
     /** 不再盯：主进程之后的死亡不再拉起。 */
     void unguard() = 12;
+    /**
+     * 设定这些应用读剪贴板的 appops 模式（packages 与 uids 一一对应）：allow 为真恢复默认，否则 ignore。
+     * 返回空串表示全部成功，否则是第一个失败的原因。
+     */
+    String setClipboardReads(in String[] packages, in int[] uids, boolean allow) = 13;
+    /** 临时放行一个应用读剪贴板，windowMs 后由特权进程自己改回 ignore：主进程中途死掉也不会一直放着。 */
+    String allowClipboardReadFor(String packageName, int uid, long windowMs) = 14;
+    /** 回读这些应用读剪贴板的 appops 模式（AppOpsManager.MODE_*），读不到的为 -1。 */
+    int[] clipboardReadModes(in String[] packages, in int[] uids) = 15;
+    /** 监听读剪贴板被拒：只推被拒的，放行的不推。返回空串表示成功。 */
+    String watchClipboardReads(IClipReadSink sink) = 16;
+    void unwatchClipboardReads() = 17;
 }

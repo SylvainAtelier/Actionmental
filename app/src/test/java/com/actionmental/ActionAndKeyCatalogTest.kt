@@ -114,7 +114,7 @@ class ActionAndKeyCatalogTest {
             listOf(
                 ActionCatalog.GROUP_ADB_TCPIP, ActionCatalog.GROUP_SEND_KEY, ActionCatalog.GROUP_SYMBOL, ActionCatalog.GROUP_APP,
                 ActionCatalog.GROUP_URL,
-                ActionCatalog.GROUP_SYNC,
+                ActionCatalog.GROUP_SYNC, ActionCatalog.GROUP_HTTP, ActionCatalog.GROUP_SEQUENCE,
                 ActionCatalog.GROUP_TERMUX, ActionCatalog.GROUP_SHELL,
             ),
             direct,

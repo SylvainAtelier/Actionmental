@@ -25,7 +25,7 @@ enum class SyncConflict(val label: String) {
 
 /**
  * 一条同步任务的全部配置。它随动作一起存进 DataStore、进配置导出，所以**不含密码** ——
- * 密码按 [key] 另存在 Keystore 加密的文件里（见 SyncCredentials）。
+ * 密码按 [key] 另存在 Keystore 加密的文件里（见 SecretStore）。
  *
  * [key] 在创建时生成、之后不变：基线文件与密码都挂在它上面，
  * 改主机、改目录都不该让「上一次同步到哪了」这份记忆作废。

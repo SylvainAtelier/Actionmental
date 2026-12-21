@@ -62,7 +62,7 @@ import kotlinx.coroutines.delay
  * 折叠 / 展开 / 旋转都只是一次重组，不会重建状态。
  */
 @Composable
-fun AppRoot(vm: AppViewModel, settingsRequest: Int = 0) {
+fun AppRoot(vm: AppViewModel, navigation: Pair<Destination, Int>? = null) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val settingsLoaded by vm.settingsLoaded.collectAsStateWithLifecycle()
     val toast by vm.toast.collectAsStateWithLifecycle()
@@ -107,8 +107,8 @@ fun AppRoot(vm: AppViewModel, settingsRequest: Int = 0) {
     }
 
     var destination by rememberSaveable { mutableStateOf(Destination.DASHBOARD) }
-    LaunchedEffect(settingsRequest) {
-        if (settingsRequest > 0) destination = Destination.SETTINGS
+    LaunchedEffect(navigation) {
+        navigation?.let { destination = it.first }
     }
     var editingShortcutId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingNew by rememberSaveable { mutableStateOf(false) }

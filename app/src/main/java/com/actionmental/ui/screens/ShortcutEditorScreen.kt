@@ -1,10 +1,5 @@
 package com.actionmental.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Intent
-import android.net.Uri
-import android.provider.Settings
 import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
@@ -45,8 +40,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
@@ -60,24 +53,15 @@ import com.actionmental.core.key.KeyCatalog
 import com.actionmental.core.key.KeyCombo
 import com.actionmental.core.key.SystemKeyPolicy
 import com.actionmental.core.shortcut.AppScope
-import com.actionmental.platform.HardeningNotifier
-import com.actionmental.platform.PackageBackend
-import com.actionmental.platform.TermuxBackend
 import com.actionmental.ui.ShortcutEditorViewModel
 import com.actionmental.ui.components.AmCard
 import com.actionmental.ui.components.AmComboField
 import com.actionmental.ui.components.AmKeyPickerSheet
-import com.actionmental.ui.components.AmChip
 import com.actionmental.ui.components.AmLabel
-import com.actionmental.ui.components.AmPickerSheet
 import com.actionmental.ui.components.AmPrimaryButton
 import com.actionmental.ui.components.AmSecondaryButton
 import com.actionmental.ui.components.AmSwitch
 import com.actionmental.ui.components.KeyComboRow
-import com.actionmental.ui.components.KeyTokensRow
-import com.actionmental.ui.components.PickerGroup
-import com.actionmental.ui.components.PickerItem
-import com.actionmental.ui.components.PickerTone
 import com.actionmental.ui.components.StatusDot
 import com.actionmental.ui.i18n.Text
 import com.actionmental.ui.theme.AmShape
@@ -86,7 +70,9 @@ import com.actionmental.ui.theme.AmType
 import com.actionmental.ui.theme.amColors
 
 /** 编辑页里同一时刻最多打开一个弹层。 */
-private enum class EditorSheet { KEY, ACTION, APP, URL, SHELL, TERMUX, SYNC, ADB_TCPIP, SEND_KEY, SEND_KEY_CATALOG, SYMBOL }
+private enum class EditorSheet {
+    KEY, ACTION, APP, URL, SHELL, TERMUX, SYNC, HTTP, SEQUENCE, ADB_TCPIP, SEND_KEY, SEND_KEY_CATALOG, SYMBOL,
+}
 
 /**
  * 编辑 + 录制 + 冲突确认（PRD 15）。
@@ -135,6 +121,39 @@ fun ShortcutEditorScreen(
 
     var sheet by remember { mutableStateOf<EditorSheet?>(null) }
     var openGroup by remember { mutableStateOf<String?>(null) }
+
+    // 编排的某一步也用下面这些表单：确认或取消后回到编排弹层，而不是关掉
+    val steps by vm.steps.collectAsStateWithLifecycle()
+    val stepSlot by vm.stepSlot.collectAsStateWithLifecycle()
+    val target: Action? = stepSlot.let { slot -> if (slot == null) draft.action else steps?.getOrNull(slot) }
+    val back: () -> Unit = {
+        sheet = if (stepSlot != null) EditorSheet.SEQUENCE else null
+        vm.leaveStep()
+    }
+    val commit: (Action) -> Unit = { action ->
+        sheet = if (stepSlot != null) EditorSheet.SEQUENCE else null
+        vm.setAction(action)
+    }
+    val openDirect: (String, Action?) -> EditorSheet = { groupId, current ->
+        when (groupId) {
+            ActionCatalog.GROUP_APP -> EditorSheet.APP
+            ActionCatalog.GROUP_URL -> EditorSheet.URL
+            ActionCatalog.GROUP_TERMUX -> EditorSheet.TERMUX
+            ActionCatalog.GROUP_SYNC -> EditorSheet.SYNC
+            ActionCatalog.GROUP_HTTP -> EditorSheet.HTTP
+            ActionCatalog.GROUP_SEQUENCE -> {
+                vm.editSequence()
+                EditorSheet.SEQUENCE
+            }
+            ActionCatalog.GROUP_ADB_TCPIP -> EditorSheet.ADB_TCPIP
+            ActionCatalog.GROUP_SYMBOL -> EditorSheet.SYMBOL
+            ActionCatalog.GROUP_SEND_KEY -> {
+                vm.editSendKey((current as? Action.SendKey)?.combo)
+                EditorSheet.SEND_KEY
+            }
+            else -> EditorSheet.SHELL
+        }
+    }
 
     val combo = draft.combo
     val hasMainKey = combo != null && combo.keyCode != KeyEvent.KEYCODE_UNKNOWN
@@ -186,11 +205,7 @@ fun ShortcutEditorScreen(
                     .fillMaxWidth()
                     .background(c.surfaceSunken, RoundedCornerShape(AmShape.key + 2.dp))
                     .clickable {
-                        openGroup = draft.action?.let { current ->
-                            ActionCatalog.groups.firstOrNull { group ->
-                                group.actions.any { it::class == current::class }
-                            }?.id
-                        }
+                        openGroup = draft.action?.let(ActionCatalog::groupOf)?.takeUnless { it.direct }?.id
                         sheet = EditorSheet.ACTION
                     }
                     .padding(horizontal = 12.dp, vertical = 11.dp),
@@ -312,27 +327,47 @@ fun ShortcutEditorScreen(
         )
 
         EditorSheet.ACTION -> ActionPickerSheet(
-            current = draft.action,
+            current = target,
             openGroupId = openGroup,
             onOpenGroup = { openGroup = it },
-            onPickAction = { action -> vm.setAction(action); sheet = null },
+            onPickAction = commit,
             onPickDirect = { groupId ->
                 openGroup = null
-                sheet = when (groupId) {
-                    ActionCatalog.GROUP_APP -> EditorSheet.APP
-                    ActionCatalog.GROUP_URL -> EditorSheet.URL
-                    ActionCatalog.GROUP_TERMUX -> EditorSheet.TERMUX
-                    ActionCatalog.GROUP_SYNC -> EditorSheet.SYNC
-                    ActionCatalog.GROUP_ADB_TCPIP -> EditorSheet.ADB_TCPIP
-                    ActionCatalog.GROUP_SYMBOL -> EditorSheet.SYMBOL
-                    ActionCatalog.GROUP_SEND_KEY -> {
-                        vm.editSendKey((draft.action as? Action.SendKey)?.combo)
-                        EditorSheet.SEND_KEY
-                    }
-                    else -> EditorSheet.SHELL
+                sheet = openDirect(groupId, target)
+            },
+            onDismiss = back,
+            forStep = stepSlot != null,
+        )
+
+        EditorSheet.SEQUENCE -> SequenceSheet(
+            steps = steps.orEmpty(),
+            onEditStep = { index ->
+                val step = steps.orEmpty()[index]
+                vm.editStep(index)
+                val group = ActionCatalog.groupOf(step)
+                if (group?.direct == true) {
+                    sheet = openDirect(group.id, step)
+                } else {
+                    openGroup = group?.id
+                    sheet = EditorSheet.ACTION
                 }
             },
-            onDismiss = { sheet = null },
+            onAddStep = {
+                vm.editStep(steps.orEmpty().size)
+                openGroup = null
+                sheet = EditorSheet.ACTION
+            },
+            onMove = vm::moveStep,
+            onRemove = vm::removeStep,
+            onConfirm = { vm.confirmSequence(); sheet = null },
+            onDismiss = { vm.closeSequence(); sheet = null },
+        )
+
+        EditorSheet.HTTP -> HttpRequestSheet(
+            current = target as? Action.HttpRequest,
+            vm = vm,
+            onConfirm = commit,
+            onDismiss = back,
         )
 
         EditorSheet.APP -> AppActivityPickerSheet(
@@ -340,63 +375,60 @@ fun ShortcutEditorScreen(
             loading = appsLoading,
             onShown = vm::ensureApps,
             activities = activities,
-            current = draft.action as? Action.LaunchApp,
+            current = target as? Action.LaunchApp,
             openPackage = openGroup,
             onOpenPackage = { pkg ->
                 openGroup = pkg
                 pkg?.let(vm::loadActivities)
             },
-            onPick = { app, entry ->
-                if (entry == null) vm.selectApp(app) else vm.selectActivity(app, entry)
-                sheet = null
-            },
+            onPick = { app, entry -> commit(vm.launchAction(app, entry)) },
             onRescan = vm::refreshApps,
-            onDismiss = { sheet = null },
+            onDismiss = back,
         )
 
         EditorSheet.URL -> UrlSheet(
-            current = draft.action as? Action.OpenUrl,
-            onConfirm = { url, title -> vm.setAction(Action.OpenUrl(url, title)); sheet = null },
-            onDismiss = { sheet = null },
+            current = target as? Action.OpenUrl,
+            onConfirm = { url, title -> commit(Action.OpenUrl(url, title)) },
+            onDismiss = back,
         )
 
         EditorSheet.SHELL -> ShellSheet(
-            current = draft.action as? Action.Shell,
-            onConfirm = { command, title -> vm.setAction(Action.Shell(command, title)); sheet = null },
-            onDismiss = { sheet = null },
+            current = target as? Action.Shell,
+            onConfirm = { command, title -> commit(Action.Shell(command, title)) },
+            onDismiss = back,
         )
 
         EditorSheet.TERMUX -> TermuxSheet(
-            current = draft.action as? Action.Termux,
+            current = target as? Action.Termux,
             vm = vm,
-            onConfirm = { action -> vm.setAction(action); sheet = null },
-            onDismiss = { sheet = null },
+            onConfirm = commit,
+            onDismiss = back,
         )
 
         EditorSheet.SYNC -> FolderSyncSheet(
-            current = draft.action as? Action.FolderSync,
+            current = target as? Action.FolderSync,
             vm = vm,
-            onConfirm = { action -> vm.setAction(action); sheet = null },
-            onDismiss = { sheet = null },
+            onConfirm = commit,
+            onDismiss = back,
         )
 
         EditorSheet.ADB_TCPIP -> AdbTcpipSheet(
-            current = draft.action as? Action.AdbTcpip,
+            current = target as? Action.AdbTcpip,
             vm = vm,
-            onConfirm = { action -> vm.setAction(action); sheet = null },
-            onDismiss = { sheet = null },
+            onConfirm = commit,
+            onDismiss = back,
         )
 
         EditorSheet.SEND_KEY -> SendKeySheet(
-            current = draft.action as? Action.SendKey,
+            current = target as? Action.SendKey,
             vm = vm,
             onOpenCatalog = {
                 vm.cancelRecording()
                 openGroup = KeyCatalog.openGroupFor(sendKeyCombo)
                 sheet = EditorSheet.SEND_KEY_CATALOG
             },
-            onConfirm = { action -> vm.setAction(action); sheet = null },
-            onDismiss = { sheet = null },
+            onConfirm = commit,
+            onDismiss = back,
         )
 
         EditorSheet.SEND_KEY_CATALOG -> AmKeyPickerSheet(
@@ -411,9 +443,9 @@ fun ShortcutEditorScreen(
         )
 
         EditorSheet.SYMBOL -> SymbolSheet(
-            current = draft.action as? Action.TypeSymbol,
-            onConfirm = { action -> vm.setAction(action); sheet = null },
-            onDismiss = { sheet = null },
+            current = target as? Action.TypeSymbol,
+            onConfirm = commit,
+            onDismiss = back,
         )
 
         null -> Unit
@@ -499,419 +531,6 @@ private fun DesktopIconPreview(action: Action?, name: String) {
             val bitmap = remember(action, name) { DesktopIcon.bitmap(context, action, name).asImageBitmap() }
             Image(bitmap, contentDescription = null, modifier = Modifier.requiredSize(72.dp))
         }
-    }
-}
-
-// --- 动作选择 ---------------------------------------------------------------
-
-@Composable
-private fun ActionPickerSheet(
-    current: Action?,
-    openGroupId: String?,
-    onOpenGroup: (String?) -> Unit,
-    onPickAction: (Action) -> Unit,
-    onPickDirect: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val groups = ActionCatalog.groups.map { group ->
-        PickerGroup(
-            id = group.id,
-            title = group.label,
-            subtitle = group.hint,
-            badge = if (group.direct) null else group.actions.size.toString(),
-            direct = group.direct,
-            items = if (group.direct) null else group.actions.mapIndexed { index, action ->
-                PickerItem(
-                    id = index.toString(),
-                    title = action.label,
-                    subtitle = action.detail,
-                    badge = if (action.requiresPrivilege) "SHIZUKU" else null,
-                    tone = PickerTone.WARN,
-                    selected = action == current,
-                )
-            },
-        )
-    }
-
-    AmPickerSheet(
-        title = "选择动作",
-        subtitle = "一级是能力，二级才是具体动作",
-        groups = groups,
-        openGroupId = openGroupId,
-        onOpenGroup = onOpenGroup,
-        searchPlaceholder = "搜索动作…",
-        emptyHint = "没有匹配的动作",
-        onPick = { groupId, itemId ->
-            val group = ActionCatalog.groups.first { it.id == groupId }
-            if (group.direct || itemId == null) onPickDirect(groupId)
-            else onPickAction(group.actions[itemId.toInt()])
-        },
-        onDismiss = onDismiss,
-    )
-}
-
-// --- 应用 / Activity 选择 ----------------------------------------------------
-
-private const val DEFAULT_ENTRY_ID = "__default__"
-
-@Composable
-private fun AppActivityPickerSheet(
-    apps: List<PackageBackend.InstalledApp>,
-    loading: Boolean,
-    onShown: () -> Unit,
-    activities: Map<String, List<PackageBackend.ActivityEntry>>,
-    current: Action.LaunchApp?,
-    openPackage: String?,
-    onOpenPackage: (String?) -> Unit,
-    onPick: (PackageBackend.InstalledApp, PackageBackend.ActivityEntry?) -> Unit,
-    onRescan: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    LaunchedEffect(Unit) { onShown() }
-    val groups = remember(apps, activities, current) {
-        apps.map { app ->
-            val loaded = activities[app.packageName]
-            PickerGroup(
-                id = app.packageName,
-                title = app.label,
-                subtitle = app.packageName,
-                badge = when {
-                    app.frozen -> "已冻结"
-                    loaded != null -> loaded.size.toString()
-                    else -> null
-                },
-                loading = loaded == null,
-                items = loaded?.let { entries ->
-                    listOf(
-                        PickerItem(
-                            id = DEFAULT_ENTRY_ID,
-                            title = "默认启动入口",
-                            subtitle = "由系统决定，应用更新后依然有效",
-                            selected = current?.packageName == app.packageName && current.isDefaultEntry,
-                        )
-                    ) + entries.filterNot { it.isDefaultEntry }.map { entry ->
-                        PickerItem(
-                            id = entry.className,
-                            title = entry.label,
-                            subtitle = entry.className,
-                            badge = if (entry.requiresPrivilege) "SHIZUKU" else null,
-                            tone = PickerTone.WARN,
-                            selected = current?.packageName == app.packageName &&
-                                current.activity == entry.className,
-                        )
-                    }
-                },
-            )
-        }
-    }
-
-    AmPickerSheet(
-        title = "选择要启动的应用",
-        subtitle = "点开应用再选入口；已冻结的应用会先通过 Shizuku 解冻",
-        groups = groups,
-        openGroupId = openPackage,
-        onOpenGroup = onOpenPackage,
-        searchPlaceholder = "搜索应用名或包名…",
-        emptyHint = "这个应用没有可启动的入口",
-        loading = loading,
-        onPick = { packageName, itemId ->
-            val app = apps.firstOrNull { it.packageName == packageName } ?: return@AmPickerSheet
-            val entry = activities[packageName]?.firstOrNull { it.className == itemId }
-            if (itemId == null || itemId == DEFAULT_ENTRY_ID) onPick(app, null) else onPick(app, entry)
-        },
-        onDismiss = onDismiss,
-        header = {
-            Row(horizontalArrangement = Arrangement.spacedBy(AmSpace.s1)) {
-                AmSecondaryButton("重新扫描应用", onRescan)
-            }
-        },
-    )
-}
-
-// --- 链接 / Shell 输入 -------------------------------------------------------
-
-@Composable
-private fun UrlSheet(
-    current: Action.OpenUrl?,
-    onConfirm: (String, String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var url by remember { mutableStateOf(current?.url.orEmpty()) }
-    var title by remember { mutableStateOf(current?.title.orEmpty()) }
-    val normalized = PackageBackend.normalizeUrl(url)
-
-    InputSheet(
-        title = "打开链接",
-        subtitle = "交给系统默认浏览器。应用自身不联网。",
-        confirmText = "使用这个链接",
-        confirmEnabled = normalized != null,
-        footnote = normalized ?: "补全后的地址会显示在这里",
-        onConfirm = { onConfirm(normalized!!, title.trim()) },
-        onDismiss = onDismiss,
-    ) {
-        LabeledField("网址 · URL", url, "example.com/page") { url = it }
-        Spacer(Modifier.height(AmSpace.s2))
-        LabeledField("名称 · 可选", title, "列表里显示的名字") { title = it }
-    }
-}
-
-@Composable
-private fun ShellSheet(
-    current: Action.Shell?,
-    onConfirm: (String, String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var command by remember { mutableStateOf(current?.command.orEmpty()) }
-    var title by remember { mutableStateOf(current?.title.orEmpty()) }
-
-    InputSheet(
-        title = "Shell 命令",
-        subtitle = "逐条明确配置，不做通用包装。需要 Shizuku。",
-        confirmText = "设为 Shell 动作",
-        confirmEnabled = command.isNotBlank(),
-        footnote = "命令原样执行，输出会记录在旋转诊断页的 SHELL 日志里",
-        onConfirm = { onConfirm(command.trim(), title.trim()) },
-        onDismiss = onDismiss,
-    ) {
-        LabeledField("命令 · COMMAND", command, "例如 wm density reset") { command = it }
-        Spacer(Modifier.height(AmSpace.s2))
-        LabeledField("名称 · 可选", title, "列表里显示的名字") { title = it }
-    }
-}
-
-/**
- * Termux 命令。前提写在表单上方，而不是等用户按下快捷键才发现跑不起来：
- * 装没装、给没给执行权限、给没给通知权限，各一行，缺哪一项就在那一行上补。
- * allow-external-apps 从外面查不到，只能把那条命令摆出来让用户复制。
- */
-@Composable
-private fun TermuxSheet(
-    current: Action.Termux?,
-    vm: ShortcutEditorViewModel,
-    onConfirm: (Action.Termux) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val c = amColors
-    val context = LocalContext.current
-    var command by remember { mutableStateOf(current?.command.orEmpty()) }
-    var title by remember { mutableStateOf(current?.title.orEmpty()) }
-    var background by remember { mutableStateOf(current?.background ?: true) }
-
-    var installed by remember { mutableStateOf(vm.termuxInstalled()) }
-    var granted by remember { mutableStateOf(vm.termuxPermissionGranted()) }
-    var canNotify by remember { mutableStateOf(vm.notificationsAllowed()) }
-    var overlay by remember { mutableStateOf(vm.termuxOverlayGranted()) }
-    // 系统对拒绝过两次的权限不再弹框，申请过一轮之后再点就直接送去应用详情页
-    var asked by remember { mutableStateOf(false) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        installed = vm.termuxInstalled()
-        granted = vm.termuxPermissionGranted()
-        canNotify = vm.notificationsAllowed()
-        overlay = vm.termuxOverlayGranted()
-    }
-    val launcher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        asked = true
-        granted = vm.termuxPermissionGranted()
-        canNotify = vm.notificationsAllowed()
-    }
-    val requestPermissions: () -> Unit = {
-        val wanted = buildList {
-            if (!granted) add(TermuxBackend.PERMISSION)
-            if (!canNotify && HardeningNotifier.requiresRuntimePermission) add(HardeningNotifier.permission)
-        }
-        if (asked || wanted.isEmpty()) {
-            context.startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        } else {
-            launcher.launch(wanted.toTypedArray())
-        }
-    }
-
-    InputSheet(
-        title = "Termux 命令",
-        subtitle = "交给 Termux 执行，pkg 装的工具与 ~/ 下的脚本都能用。不需要 Shizuku。",
-        confirmText = "设为 Termux 动作",
-        confirmEnabled = command.isNotBlank(),
-        footnote = if (background) {
-            "先加载 ~/.bashrc 再执行，其中的函数与别名可用；工作目录为 Termux 主目录。跑完发一条通知：成功静默，失败提醒，正文是输出的最后几行"
-        } else {
-            "先加载 ~/.bashrc 再执行，其中的函数与别名可用；工作目录为 Termux 主目录。在 Termux 里新开一个会话，输出直接显示在终端里"
-        },
-        onConfirm = { onConfirm(Action.Termux(command.trim(), title.trim(), background)) },
-        onDismiss = onDismiss,
-    ) {
-        TermuxRequirement(
-            ok = installed,
-            text = if (installed) "Termux 已安装" else "未安装 Termux · 请从 F-Droid 或 GitHub 安装",
-        )
-        TermuxRequirement(
-            ok = granted,
-            text = if (granted) "已授予执行权限" else "未授予 Termux 执行权限",
-            action = if (installed && !granted) "去授权" else null,
-            onAction = requestPermissions,
-        )
-        if (!background && installed) {
-            // 缺的是 Termux 的权限，不是本应用的：按钮直接送到 Termux 那一页
-            TermuxRequirement(
-                ok = overlay == true,
-                warnOnly = overlay == null,
-                text = when (overlay) {
-                    true -> "Termux 可显示在其他应用上层"
-                    false -> "Termux 未获「显示在其他应用上层」权限 · 前台执行打不开终端"
-                    null -> "无法确认 Termux 的「显示在其他应用上层」权限 · 前台执行需要它"
-                },
-                action = if (overlay != true) "去设置" else null,
-                onAction = vm::openTermuxOverlaySettings,
-            )
-        }
-        if (background) {
-            TermuxRequirement(
-                ok = canNotify,
-                warnOnly = true,
-                text = if (canNotify) "可以发送结果通知" else "通知被关闭 · 结果只记在日志里",
-                action = if (!canNotify) "允许通知" else null,
-                onAction = requestPermissions,
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        Text("还需在 Termux 里执行一次：", style = AmType.secondary, color = c.inkMid)
-        Spacer(Modifier.height(4.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                TermuxBackend.PROPERTIES_HINT,
-                style = AmType.data,
-                color = c.ink,
-                modifier = Modifier
-                    .weight(1f)
-                    .background(c.surfaceSunken, RoundedCornerShape(AmShape.key))
-                    .padding(8.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            AmSecondaryButton("复制", {
-                context.getSystemService(ClipboardManager::class.java)
-                    ?.setPrimaryClip(ClipData.newPlainText("termux", TermuxBackend.PROPERTIES_HINT))
-            })
-        }
-        Spacer(Modifier.height(AmSpace.s3))
-        LabeledField("命令 · COMMAND", command, "例如 ~/bin/sync.sh 或 pkg upgrade -y") { command = it }
-        Spacer(Modifier.height(AmSpace.s2))
-        LabeledField("名称 · 可选", title, "列表与通知里显示的名字") { title = it }
-        Spacer(Modifier.height(AmSpace.s2))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("后台执行", style = AmType.body, color = c.ink)
-                Text(
-                    if (background) "不打开 Termux，完成后通知结果" else "关闭 · 打开 Termux 新会话前台执行",
-                    style = AmType.data,
-                    color = c.inkFaint,
-                )
-            }
-            AmSwitch(background, onCheckedChange = { background = it }, label = "后台执行")
-        }
-    }
-}
-
-@Composable
-internal fun TermuxRequirement(
-    ok: Boolean,
-    text: String,
-    warnOnly: Boolean = false,
-    action: String? = null,
-    onAction: () -> Unit = {},
-) {
-    val c = amColors
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
-        StatusDot(
-            when {
-                ok -> c.ok
-                warnOnly -> c.warn
-                else -> c.accent
-            }
-        )
-        Text(text, style = AmType.data, color = if (ok) c.inkMid else c.ink, modifier = Modifier.weight(1f))
-        if (action != null) AmSecondaryButton(action, onAction)
-    }
-}
-
-@Composable
-internal fun InputSheet(
-    title: String,
-    subtitle: String,
-    confirmText: String,
-    confirmEnabled: Boolean,
-    footnote: String,
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    val c = amColors
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = c.surface,
-        shape = RoundedCornerShape(topStart = AmShape.sheet, topEnd = AmShape.sheet),
-    ) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = AmSpace.screen)) {
-            // Bound the form to the remaining sheet height; keep actions outside scrolling.
-            Column(
-                Modifier
-                    .weight(1f, fill = false)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                Text(title, style = AmType.cardTitle, color = c.ink)
-                Text(subtitle, style = AmType.secondary, color = c.inkMid)
-                Spacer(Modifier.height(AmSpace.s3))
-                content()
-                Spacer(Modifier.height(AmSpace.s2))
-                Text(footnote, style = AmType.data, color = c.inkFaint)
-                Spacer(Modifier.height(AmSpace.s3))
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(AmSpace.s1)) {
-                AmPrimaryButton(
-                    confirmText,
-                    onClick = onConfirm,
-                    enabled = confirmEnabled,
-                    modifier = Modifier.weight(1f),
-                )
-                AmSecondaryButton("取消", onDismiss)
-            }
-            Spacer(Modifier.height(AmSpace.s4))
-        }
-    }
-}
-
-@Composable
-internal fun LabeledField(
-    label: String,
-    value: String,
-    placeholder: String,
-    secret: Boolean = false,
-    keyboard: androidx.compose.ui.text.input.KeyboardType = androidx.compose.ui.text.input.KeyboardType.Text,
-    onValueChange: (String) -> Unit,
-) {
-    val c = amColors
-    Column {
-        AmLabel(label)
-        Spacer(Modifier.height(4.dp))
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = true,
-            placeholder = { Text(placeholder, style = AmType.secondary, color = c.inkFaint) },
-            visualTransformation = if (secret) androidx.compose.ui.text.input.PasswordVisualTransformation()
-            else androidx.compose.ui.text.input.VisualTransformation.None,
-            keyboardOptions = if (secret) androidx.compose.foundation.text.KeyboardOptions(
-                keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
-            ) else androidx.compose.foundation.text.KeyboardOptions(keyboardType = keyboard),
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(AmShape.key + 2.dp),
-        )
     }
 }
 

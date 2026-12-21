@@ -32,6 +32,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,7 +50,7 @@ import java.io.File
  */
 class SyncBackend(
     private val context: Context,
-    private val credentials: SyncCredentials,
+    private val credentials: com.actionmental.platform.SecretStore,
     private val translate: (String) -> String,
 ) {
     data class Running(
@@ -142,6 +143,17 @@ class SyncBackend(
         renderJob?.cancel()
         renderJob = scope.launch { renderLoop() }
         return ActionResult.Ok(translate("同步已开始"))
+    }
+
+    /** [start] 并等到这一次同步结束：编排里的下一步要等它传完。 */
+    suspend fun run(config: SyncConfig): ActionResult {
+        val since = System.currentTimeMillis()
+        val started = start(config)
+        if (started !is ActionResult.Ok) return started
+        val report = last.first { (it[config.key]?.at ?: 0L) >= since }.getValue(config.key).report
+        val line = SyncSummary.line(report) { it }
+        return if (report.succeeded) ActionResult.Ok(line)
+        else ActionResult.Failed(ActionResult.Reason.EXECUTION_FAILED, line)
     }
 
     fun cancel() {

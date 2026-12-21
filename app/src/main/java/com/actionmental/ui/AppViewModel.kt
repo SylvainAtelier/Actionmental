@@ -716,6 +716,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         it.copy(clipHistoryExcluded = it.clipHistoryExcluded - packageName)
     }
 
+    // --- 剪贴板读取屏障 ---------------------------------------------------------
+
+    val clipGuard: StateFlow<com.actionmental.platform.ClipGuard.State> = graph.clipGuard.state
+
+    /** 开关、放行名单一变，AppGraph 那边就按新名单对账一次。 */
+    fun setClipGuard(on: Boolean) = updateSettings { it.copy(clipGuard = on) }
+
+    fun allowClipRead(packageName: String) {
+        graph.clipGuard.forget(packageName)
+        updateSettings { it.copy(clipGuardAllowed = it.clipGuardAllowed + packageName) }
+    }
+
+    fun denyClipRead(packageName: String) = updateSettings {
+        it.copy(clipGuardAllowed = it.clipGuardAllowed - packageName)
+    }
+
+    fun markClipGuardSeen() = graph.clipGuard.markSeen()
+
     // --- 其他 -----------------------------------------------------------------
 
     fun runAction(action: Action) = viewModelScope.launch {

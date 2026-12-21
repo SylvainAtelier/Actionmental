@@ -41,6 +41,7 @@
           因为同步靠「大小 + 修改时间」判断变化，而 SAF 每个文件一次跨进程查询、也不能可靠设置修改时间。
           没用到「文件夹同步」的人永远不会被要求授予它。
         - FOREGROUND_SERVICE_DATA_SYNC：同步期间的前台服务类型。
+        - usesCleartextTraffic：API 请求动作要能调局域网里只有 http:// 的服务（NAS、Home Assistant）。
     -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -77,6 +78,7 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
         android:theme="@style/Theme.Actionmental">
 
         <activity

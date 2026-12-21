@@ -156,25 +156,66 @@ class ShortcutEditorViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    fun selectApp(app: PackageBackend.InstalledApp) {
-        setAction(
-            Action.LaunchApp(
-                packageName = app.packageName,
-                activity = null,
-                appLabel = app.label,
-            )
+    /** [entry] 为 null 表示默认启动入口。 */
+    fun launchAction(app: PackageBackend.InstalledApp, entry: PackageBackend.ActivityEntry?): Action.LaunchApp {
+        val specific = entry?.takeUnless { it.isDefaultEntry }
+        return Action.LaunchApp(
+            packageName = app.packageName,
+            activity = specific?.className,
+            appLabel = app.label,
+            activityLabel = specific?.label.orEmpty(),
         )
     }
 
-    fun selectActivity(app: PackageBackend.InstalledApp, entry: PackageBackend.ActivityEntry) {
-        setAction(
-            Action.LaunchApp(
-                packageName = app.packageName,
-                activity = if (entry.isDefaultEntry) null else entry.className,
-                appLabel = app.label,
-                activityLabel = if (entry.isDefaultEntry) "" else entry.label,
-            )
-        )
+    /** API 请求。密钥只经这里进 Keystore，和 NAS 密码一样不进草稿。 */
+    fun newHttpId(): String = java.util.UUID.randomUUID().toString()
+    fun httpHasKey(request: Action.HttpRequest): Boolean = graph.httpBackend.hasKey(request)
+    fun saveHttpKey(request: Action.HttpRequest, key: String) = graph.httpBackend.saveKey(request, key)
+    suspend fun testHttp(request: Action.HttpRequest, typedKey: String) = graph.httpBackend.call(request, typedKey)
+
+    // --- 编排 ---------------------------------------------------------------
+    //
+    // 步骤表单就是主动作的那几张；[stepSlot] 不为空时，表单确认的结果落到这一步，而不是快捷键本身。
+
+    private val _steps = MutableStateFlow<List<Action>?>(null)
+
+    /** 编排弹层里正在编辑的步骤；弹层没开时为 null。 */
+    val steps: StateFlow<List<Action>?> = _steps.asStateFlow()
+
+    private val _stepSlot = MutableStateFlow<Int?>(null)
+
+    /** 正在编辑第几步；等于步骤数表示新加一步。 */
+    val stepSlot: StateFlow<Int?> = _stepSlot.asStateFlow()
+
+    fun editSequence() {
+        _steps.value = (_draft.value.action as? Action.Sequence)?.steps.orEmpty()
+    }
+
+    fun editStep(index: Int) {
+        _stepSlot.value = index
+    }
+
+    fun leaveStep() {
+        _stepSlot.value = null
+    }
+
+    fun moveStep(index: Int, by: Int) = _steps.update { steps ->
+        val target = index + by
+        if (steps == null || target !in steps.indices) steps
+        else steps.toMutableList().apply { add(target, removeAt(index)) }
+    }
+
+    fun removeStep(index: Int) = _steps.update { steps -> steps?.filterIndexed { i, _ -> i != index } }
+
+    fun confirmSequence() {
+        val steps = _steps.value ?: return
+        closeSequence()
+        setAction(Action.Sequence(steps))
+    }
+
+    fun closeSequence() {
+        _steps.value = null
+        _stepSlot.value = null
     }
 
     /** @param id 传 null 表示新建。 */
@@ -196,6 +237,7 @@ class ShortcutEditorViewModel(application: Application) : AndroidViewModel(appli
             Draft(id = repository.newId(), combo = presetCombo)
         }
         _conflict.value = null
+        closeSequence()
         pinAfterSave = false
     }
 
@@ -289,8 +331,17 @@ class ShortcutEditorViewModel(application: Application) : AndroidViewModel(appli
         )
     }
 
+    /** 表单确认的去处：正在编辑编排的某一步时落到那一步，否则就是快捷键的动作。 */
     fun setAction(action: Action) {
-        _draft.value = _draft.value.copy(action = action)
+        val slot = _stepSlot.value
+        if (slot == null) {
+            _draft.value = _draft.value.copy(action = action)
+            return
+        }
+        _steps.update { steps ->
+            steps?.let { if (slot < it.size) it.toMutableList().apply { set(slot, action) } else it + action }
+        }
+        _stepSlot.value = null
     }
 
     fun setLabel(label: String) {

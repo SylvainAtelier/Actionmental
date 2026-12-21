@@ -1,4 +1,4 @@
-package com.actionmental.platform.sync
+package com.actionmental.platform
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
@@ -11,14 +11,14 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * NAS 密码的保险柜。
+ * 密码与 API Key 的保险柜：NAS 密码、MiniMax Token、API 请求的密钥都在这里。
  *
  * 动作配置会进 DataStore、进配置导出、进云备份，所以密码绝不能放在里面。
  * 这里用 Android Keystore 里的 AES-GCM 密钥加密，密文放在应用私有的 SharedPreferences 里 ——
  * 密钥本身出不了硬件/系统的安全区，拷走密文文件也解不开。
  * 备份规则只收 datastore/，所以这份密文不会跟着备份走；换机后需要重新输入一次密码。
  */
-class SyncCredentials(context: Context) {
+class SecretStore(context: Context) {
 
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 

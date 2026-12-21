@@ -267,6 +267,9 @@ class PackageBackend(private val context: Context) {
         ).toString()
     }.getOrDefault(packageName)
 
+    fun iconOf(packageName: String): android.graphics.drawable.Drawable? =
+        runCatching { context.packageManager.getApplicationIcon(packageName) }.getOrNull()
+
     companion object {
         /** 用户不会输入 scheme。补 https，并挡掉明显不是链接的输入。 */
         fun normalizeUrl(raw: String): String? {
