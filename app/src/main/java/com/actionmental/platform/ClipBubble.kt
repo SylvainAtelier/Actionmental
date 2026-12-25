@@ -38,7 +38,7 @@ import kotlin.math.abs
  * 点它不会把焦点从正在打字的输入框上抢走，于是「点按钮 → 点一条」就能直接写进原来的框里，
  * 这是不接键盘时最顺手的一条路。
  *
- * 平时半透明退到一边，手指碰到才变实：它常年占着屏幕一角，不该比内容更抢眼。
+ * 平时圆退成半透明，手指碰到才变实：它常年占着屏幕一角，不该比内容更抢眼。角标不跟着退。
  * 剪贴板读取屏障借它说话：拦下读取时旁边滑出一条提示（[notice]），之后收成角标（[guard]）。
  * 除 [show] / [hide] 外全在主线程。
  */
@@ -146,14 +146,14 @@ class ClipBubble(
     }
 
     /**
-     * 按钮本体。窗口比圆大一圈（48dp 触控区包着 44dp 的圆），手指不用对得那么准。
+     * 按钮本体。窗口比圆大一圈（48dp 触控区包着 36dp 的圆），手指不用对得那么准。
      *
      * 拖动时窗口用左上角坐标跟手；松手吸边后改成「贴左 / 贴右 + 边距」的相对定位，
      * 这样转屏后不用重算横坐标，自然还贴在同一侧。
      */
     private inner class BubbleView(context: Context, private val wm: WindowManager) : FrameLayout(context) {
         val touchSize = dp(48f)
-        private val margin = dp(6f)
+        private val margin = dp(2f)
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
         lateinit var params: WindowManager.LayoutParams
 
@@ -165,16 +165,14 @@ class ClipBubble(
         private var startY = 0
         private var dragging = false
         private var snap: ValueAnimator? = null
-        // 有角标时退得少一些：角标本身要看得清
-        private val fade = Runnable {
-            animate().alpha(if (unseen > 0 || degraded) BADGE_IDLE_ALPHA else IDLE_ALPHA).setDuration(FADE_MS).start()
-        }
+        // 只退圆：角标留在窗口上，始终看得清
+        private val fade = Runnable { icon.animate().alpha(IDLE_ALPHA).setDuration(FADE_MS).start() }
 
         private val circle = GradientDrawable().apply { shape = GradientDrawable.OVAL }
         private val icon = ImageView(context).apply {
             setImageResource(R.drawable.ic_clip_bubble)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            val pad = dp(11f)
+            val pad = dp(9f)
             setPadding(pad, pad, pad, pad)
             // 触控落在外圈的窗口上，圆跟着它的按下态走，水波纹才出得来
             isDuplicateParentStateEnabled = true
@@ -192,10 +190,16 @@ class ClipBubble(
         }
 
         init {
-            val size = dp(44f)
+            val size = dp(36f)
             addView(icon, LayoutParams(size, size, Gravity.CENTER))
-            addView(badge, LayoutParams(LayoutParams.WRAP_CONTENT, dp(16f), Gravity.TOP or Gravity.END))
-            icon.elevation = dp(6f).toFloat()
+            addView(
+                badge,
+                LayoutParams(LayoutParams.WRAP_CONTENT, dp(16f), Gravity.TOP or Gravity.END).apply {
+                    topMargin = dp(2f)
+                    marginEnd = dp(2f)
+                },
+            )
+            icon.elevation = dp(2f).toFloat()
             isClickable = true
             setOnClickListener { onTap() }
             contentDescription = description()
@@ -235,14 +239,12 @@ class ClipBubble(
                 unseen > 0 -> " · " + guardCountDescription(unseen)
                 else -> ""
             }
-            if (!dragging && alpha < 1f) idleSoon()
+            if (!dragging && icon.alpha < 1f) idleSoon()
         }
 
         /** 有事要说：变实，过一会儿再退。 */
         fun wake(holdMs: Long) {
-            removeCallbacks(fade)
-            animate().cancel()
-            alpha = 1f
+            solid()
             postDelayed(fade, holdMs)
         }
 
@@ -267,9 +269,7 @@ class ClipBubble(
         override fun onTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    removeCallbacks(fade)
-                    animate().cancel()
-                    alpha = 1f
+                    solid()
                     snap?.cancel()
                     downRawX = event.rawX
                     downRawY = event.rawY
@@ -343,6 +343,12 @@ class ClipBubble(
             }
         }
 
+        private fun solid() {
+            removeCallbacks(fade)
+            icon.animate().cancel()
+            icon.alpha = 1f
+        }
+
         fun idleSoon() {
             removeCallbacks(fade)
             postDelayed(fade, IDLE_DELAY_MS)
@@ -402,8 +408,7 @@ class ClipBubble(
     private companion object {
         /** 出现在 `dumpsys window` 里。 */
         const val TAG = "Actionmental:clipbubble"
-        const val IDLE_ALPHA = 0.55f
-        const val BADGE_IDLE_ALPHA = 0.85f
+        const val IDLE_ALPHA = 0.4f
         const val NOTICE_AWAKE_MS = 4_500L
         const val IDLE_DELAY_MS = 2_500L
         const val FADE_MS = 300L
