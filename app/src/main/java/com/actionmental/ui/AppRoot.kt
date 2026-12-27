@@ -189,12 +189,13 @@ fun AppRoot(vm: AppViewModel, navigation: Pair<Destination, Int>? = null) {
                 Destination.SETTINGS -> {
                     val translationState by vm.translationSettings.collectAsStateWithLifecycle()
                     SettingsScreen(vm, modifier, translationState, TranslationSettingsActions(
-                        onSaveToken = vm::saveTranslationToken,
-                        onClearToken = vm::clearTranslationToken,
-                        onModelChange = vm::updateTranslationModel,
+                        onSelectService = vm::selectModelService,
+                        onSaveService = vm::saveModelService,
+                        onDeleteService = vm::deleteModelService,
+                        onClearServiceKey = vm::clearModelServiceKey,
+                        onTestService = vm::testModelService,
+                        onListModels = vm::listServiceModels,
                         onLanguagesChange = vm::updateTranslationLanguages,
-                        onTestConnection = vm::testTranslationConnection,
-                        onLoadModels = vm::loadTranslationModels,
                         onSaveSpeechToken = vm::saveSpeechToken,
                         onClearSpeechToken = vm::clearSpeechToken,
                     ))

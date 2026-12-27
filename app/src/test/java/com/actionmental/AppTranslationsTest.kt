@@ -1,5 +1,6 @@
 package com.actionmental
 
+import com.actionmental.core.translate.ModelService
 import com.actionmental.data.UserSettings
 import com.actionmental.ui.i18n.AppTranslations
 import kotlinx.serialization.json.Json
@@ -18,12 +19,22 @@ class AppTranslationsTest {
     @Test
     fun translationDefaultsMigrateExistingSettingsWithoutCredentials() {
         val settings = Json.decodeFromString<UserSettings>("""{"theme":"SYSTEM"}""")
-        assertEquals("MiniMax-M2.7", settings.translation.model)
+        assertEquals(ModelService.MINIMAX, settings.translation.service)
         assertEquals(3, settings.translation.languages.size)
         assertEquals("zh-Hans", settings.translation.lastTargetId)
         val encoded = Json.encodeToString(UserSettings.serializer(), settings)
         assertFalse(encoded.contains("apiKey", ignoreCase = true))
         assertFalse(encoded.contains("token", ignoreCase = true))
+    }
+
+    @Test
+    fun savedMiniMaxModelBecomesItsServiceAndRetiredOnesMoveToTheDefault() {
+        fun service(model: String) = Json { ignoreUnknownKeys = true }
+            .decodeFromString<UserSettings>("""{"translation":{"model":"$model","lastTargetId":"en"}}""").translation
+            .also { assertEquals("en", it.lastTargetId) }.service
+        assertEquals("MiniMax-M4", service("MiniMax-M4").model)
+        assertEquals(null, service("MiniMax-M3").effort)
+        assertEquals(ModelService.MINIMAX, service("MiniMax-M2.7"))
     }
 
     @Test

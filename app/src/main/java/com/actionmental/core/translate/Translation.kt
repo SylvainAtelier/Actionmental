@@ -13,10 +13,15 @@ data class TranslationLanguage(
 
 @Serializable
 data class TranslationSettings(
-    val model: String = "MiniMax-M2.7",
+    /** Never empty: the built-in service cannot be deleted. */
+    val services: List<ModelService> = listOf(ModelService.MINIMAX),
+    val activeServiceId: String = ModelService.MINIMAX_ID,
     val languages: List<TranslationLanguage> = DEFAULT_LANGUAGES,
     val lastTargetId: String = "zh-Hans",
 ) {
+    /** The one service every text feature uses. */
+    val service: ModelService get() = services.firstOrNull { it.id == activeServiceId } ?: services.first()
+
     companion object {
         val DEFAULT_LANGUAGES = listOf(
             TranslationLanguage("zh-Hans", "简体中文", "Translate into natural Simplified Chinese."),
@@ -26,18 +31,17 @@ data class TranslationSettings(
     }
 }
 
-data class TranslationRequest(val source: String, val target: TranslationLanguage, val model: String) {
+data class TranslationRequest(val source: String, val target: TranslationLanguage, val service: ModelService) {
     val prompt: String get() = target.prompt.trim() + "\n\n" + rulesFor(target.id)
     fun validate() {
-        if (source.isBlank() || source.length > MAX_SOURCE || model.isBlank() || model.length > 128 ||
-            model.any { it.isISOControl() } || target.id.isBlank() || target.id.length > 128 ||
+        if (source.isBlank() || source.length > MAX_SOURCE || !service.valid || target.id.isBlank() || target.id.length > 128 ||
             target.name.isBlank() || target.name.length > 80 || target.prompt.isBlank() || target.prompt.length > 2000
         ) throw TranslationException(TranslationFailure.INVALID_REQUEST)
     }
 
     /** Length-prefixed fields avoid ambiguous concatenations and include the actual prompt. */
     val matchKey: String get() {
-        val value = listOf(source, target.id, prompt, model).joinToString("") { "${it.length}:$it" }
+        val value = listOf(source, target.id, prompt, service.model).joinToString("") { "${it.length}:$it" }
         return MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
     }
@@ -126,7 +130,7 @@ object VoiceCommand {
     private const val MAX_PROMPT = 1990
 }
 
-data class TranslationResult(val text: String, val reasoning: String = "")
+data class TranslationResult(val text: String)
 
 @Serializable
 data class TranslationHistoryEntry(
@@ -142,7 +146,10 @@ data class TranslationHistoryEntry(
 
 enum class TranslationFailure {
     MISSING_TOKEN, INVALID_REQUEST, NETWORK, TIMEOUT, HTTP, AUTH, RATE_LIMIT, PROVIDER, INCOMPLETE, EMPTY_RESPONSE,
+    /** The address does not serve the model list. */
     MODELS_UNSUPPORTED,
+    /** The address does not serve the Responses API, or not for this model. */
+    RESPONSES_UNSUPPORTED,
 }
 
 /** No raw transport exception, server body or credentials may cross this boundary. */

@@ -20,12 +20,11 @@ import com.actionmental.core.shortcut.Shortcut
 import com.actionmental.data.UserSettings
 import com.actionmental.platform.PackageBackend
 import com.actionmental.core.clip.ClipEntry
+import com.actionmental.core.translate.ModelService
 import com.actionmental.core.translate.TranslationLanguage
+import com.actionmental.core.translate.TranslationSettings
 import com.actionmental.ui.screens.TranslationSettingsUiState
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import com.actionmental.core.translate.TranslationException
-import com.actionmental.core.translate.TranslationFailure
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +34,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -55,41 +55,62 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val translationOperations = MutableStateFlow(TranslationSettingsUiState())
     val translationSettings = combine(settings, translationOperations) { saved, operation ->
-        operation.copy(settings = saved.translation)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), TranslationSettingsUiState())
+        operation.copy(settings = saved.translation,
+            keyedServices = saved.translation.services.filter { graph.secretStore.has(it.secretKey) }.map { it.id }.toSet())
+    }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), TranslationSettingsUiState())
 
-    private var translationModelsJob: Job? = null
-    private var translationModelsGeneration = 0L
-
-    /** An empty draft cancels and clears; null uses the encrypted token already saved on this device. */
-    fun loadTranslationModels(tokenDraft: String?) {
-        val generation = ++translationModelsGeneration
-        translationModelsJob?.cancel()
-        translationModelsJob = null
-        translationOperations.update { it.copy(models = emptyList(), modelsLoading = false,
-            modelsMessage = null, modelsFailed = false, modelsUnsupported = false) }
-        if (tokenDraft != null && tokenDraft.isBlank()) return
-        translationOperations.update { it.copy(modelsLoading = true) }
-        translationModelsJob = viewModelScope.launch {
-            try {
-                val models = graph.miniMaxTranslator.listModels(tokenDraft)
-                if (generation != translationModelsGeneration) return@launch
-                // 取到列表就直接弹出下拉，不再额外提示；只有空列表才需要说明
-                translationOperations.update { it.copy(models = models, modelsLoading = false, modelsFailed = false,
-                    modelsMessage = if (models.isEmpty()) "服务器未返回可用模型" else null,
-                    modelsFetchCount = it.modelsFetchCount + 1) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                if (generation != translationModelsGeneration) return@launch
-                val unsupported = (error as? TranslationException)?.kind == TranslationFailure.MODELS_UNSUPPORTED
-                translationOperations.update { it.copy(modelsLoading = false, modelsFailed = !unsupported,
-                    modelsUnsupported = unsupported, modelsMessage = if (unsupported)
-                        "当前接口不支持获取模型列表" else translationFailureMessage(error),
-                    modelsFetchCount = it.modelsFetchCount + 1) }
+    /** Adds or replaces [service]; a new one becomes active. A blank [key] keeps the saved one while the origin is unchanged. */
+    fun saveModelService(service: ModelService, key: String) {
+        if (!service.valid || (key.isNotEmpty() && !ModelService.validKey(key))) return
+        changeTranslation("服务保存失败，请重试") {
+            withContext(Dispatchers.IO) {
+                if (keyMoved(service)) graph.secretStore.remove(service.secretKey)
+                graph.settingsRepository.update { saved ->
+                    val known = saved.translation.services
+                    val added = known.none { it.id == service.id }
+                    saved.copy(translation = saved.translation.copy(
+                        services = if (added) known + service else known.map { if (it.id == service.id) service else it },
+                        activeServiceId = if (added) service.id else saved.translation.activeServiceId))
+                }
+                // Last, so a new key can never be sent to the address it replaces.
+                if (key.isNotEmpty()) graph.secretStore.save(service.secretKey, key)
             }
         }
     }
+
+    fun selectModelService(id: String) = saveTranslationSettings { it.copy(activeServiceId = id) }
+
+    fun deleteModelService(service: ModelService) {
+        if (service.builtIn) return
+        changeTranslation("服务删除失败，请重试") {
+            withContext(Dispatchers.IO) { graph.secretStore.remove(service.secretKey) }
+            graph.settingsRepository.update { saved ->
+                saved.copy(translation = saved.translation.copy(services = saved.translation.services.filterNot { it.id == service.id }))
+            }
+        }
+    }
+
+    fun clearModelServiceKey(service: ModelService) = changeTranslation("服务保存失败，请重试") {
+        withContext(Dispatchers.IO) { graph.secretStore.remove(service.secretKey) }
+    }
+
+    suspend fun testModelService(service: ModelService, key: String): Result<Unit> =
+        probe(service) { graph.modelClient.testConnection(it, key.ifEmpty { null }) }
+
+    suspend fun listServiceModels(service: ModelService, key: String): Result<List<String>> =
+        probe(service) { graph.modelClient.listModels(it, key.ifEmpty { null }) }
+
+    /** Unsaved form input: under a new address the saved key must stay out of reach, so the probe gets an id without one. */
+    private suspend fun <T> probe(service: ModelService, call: suspend (ModelService) -> T): Result<T> = try {
+        Result.success(call(if (keyMoved(service)) service.copy(id = UUID.randomUUID().toString()) else service))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        Result.failure(error)
+    }
+
+    private fun keyMoved(service: ModelService): Boolean =
+        settings.value.translation.services.any { it.id == service.id && it.origin != service.origin }
 
     fun saveSpeechToken(token: String) = changeSpeechToken(token)
     fun clearSpeechToken() = changeSpeechToken(null)
@@ -114,36 +135,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveTranslationToken(token: String) = changeTranslationToken(token)
-    fun clearTranslationToken() = changeTranslationToken(null)
-
-    private fun changeTranslationToken(token: String?) {
-        if (translationOperations.value.tokenSaving || translationOperations.value.connectionTesting) return
-        loadTranslationModels("")
-        translationOperations.update { it.copy(tokenSaving = true, tokenMessage = null, connectionMessage = null) }
-        viewModelScope.launch {
-            try {
-                val present = withContext(Dispatchers.IO) {
-                    if (token == null) graph.miniMaxTranslator.clearToken() else graph.miniMaxTranslator.saveToken(token)
-                    graph.miniMaxTranslator.hasToken()
-                }
-                translationOperations.update { it.copy(tokenConfigured = present, tokenSaving = false,
-                    tokenFailed = false, tokenMessage = if (token == null) "Token 已移除" else "Token 已保存") }
-                if (token != null && present) loadTranslationModels(null)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                translationOperations.update { it.copy(tokenSaving = false, tokenFailed = true, tokenMessage = "Token 保存失败，请重试") }
-            }
-        }
-    }
-
-    fun updateTranslationModel(model: String) {
-        val clean = model.trim()
-        if (clean.isBlank() || clean.length > 128 || clean.any { it.isWhitespace() || it.isISOControl() }) return
-        saveTranslationSettings { it.copy(model = clean) }
-    }
-
     fun updateTranslationLanguages(languages: List<TranslationLanguage>) {
         if (languages.isEmpty() || languages.size > 30 || languages.map { it.id }.distinct().size != languages.size ||
             languages.any { it.id.isBlank() || it.id.length > 128 || it.name.isBlank() || it.name.length > 80 ||
@@ -152,33 +143,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             lastTargetId = previous.lastTargetId.takeIf { id -> languages.any { it.id == id } } ?: languages.first().id) }
     }
 
-    private fun saveTranslationSettings(transform: (com.actionmental.core.translate.TranslationSettings) -> com.actionmental.core.translate.TranslationSettings) {
-        translationOperations.update { it.copy(connectionMessage = null) }
+    private fun saveTranslationSettings(transform: (TranslationSettings) -> TranslationSettings) = changeTranslation("设置保存失败，请重试") {
+        graph.settingsRepository.update { it.copy(translation = transform(it.translation)) }
+    }
+
+    private fun changeTranslation(failure: String, change: suspend () -> Unit) {
         viewModelScope.launch {
             try {
-                graph.settingsRepository.update { it.copy(translation = transform(it.translation)) }
+                change()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                translationOperations.update { it.copy(tokenFailed = true, tokenMessage = "设置保存失败，请重试") }
+                _toast.value = failure
             }
-        }
-    }
-
-    fun testTranslationConnection() {
-        if (translationOperations.value.tokenSaving || translationOperations.value.connectionTesting) return
-        val model = settings.value.translation.model
-        translationOperations.update { it.copy(connectionTesting = true, connectionMessage = null) }
-        viewModelScope.launch {
-            try {
-                graph.miniMaxTranslator.testConnection(model)
-                translationOperations.update { it.copy(connectionTesting = false, connectionFailed = false, connectionMessage = "连接成功") }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                translationOperations.update { it.copy(connectionTesting = false, connectionFailed = true,
-                    connectionMessage = translationFailureMessage(error)) }
-            }
+            // Keys are not part of the settings flow; this re-reads which services have one.
+            translationOperations.update { it.copy(keyRevision = it.keyRevision + 1) }
         }
     }
 
@@ -234,11 +213,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            val (present, speech) = withContext(Dispatchers.IO) {
-                runCatching { graph.miniMaxTranslator.hasToken() }.getOrDefault(false) to
-                    runCatching { graph.miniMaxSpeech.hasDedicatedToken() }.getOrDefault(false)
+            val speech = withContext(Dispatchers.IO) {
+                runCatching { graph.miniMaxSpeech.hasDedicatedToken() }.getOrDefault(false)
             }
-            translationOperations.update { it.copy(tokenConfigured = present, speechTokenConfigured = speech) }
+            translationOperations.update { it.copy(speechTokenConfigured = speech) }
         }
         // 自愈发生在图里、可能在用户没看屏幕时；界面一回来就把它接过来当作提示
         viewModelScope.launch {

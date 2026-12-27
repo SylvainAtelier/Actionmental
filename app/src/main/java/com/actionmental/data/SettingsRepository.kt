@@ -136,6 +136,7 @@ data class UserSettings(
      */
     val clipQuickShortcuts: List<String> = emptyList(),
     /** Non-secret translation preferences; credentials and history never enter DataStore. */
+    @Serializable(with = com.actionmental.core.translate.TranslationSettingsSerializer::class)
     val translation: com.actionmental.core.translate.TranslationSettings = com.actionmental.core.translate.TranslationSettings(),
 ) {
     enum class Theme(val label: String) { LIGHT("浅色"), DARK("深色"), SYSTEM("跟随系统") }

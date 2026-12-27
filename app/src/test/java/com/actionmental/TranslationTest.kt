@@ -1,7 +1,7 @@
 package com.actionmental
 
 import com.actionmental.core.translate.*
-import com.actionmental.platform.MiniMaxTranslator
+import com.actionmental.platform.ModelClient
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -15,7 +15,8 @@ import java.util.concurrent.TimeUnit
 
 class TranslationTest {
     private val target = TranslationLanguage("en", "English", "Translate into English.")
-    private val request = TranslationRequest("你好", target, "MiniMax-M2.7")
+    private val service = ModelService("custom", "Custom", "https://api.example.com/v1", "model-a")
+    private val request = TranslationRequest("你好", target, service)
 
     @Test fun stableLanguageIdsSurviveRenameAndSettingsSerialization() {
         val changed = target.copy(name = "Renamed", prompt = "Custom prompt")
@@ -29,7 +30,7 @@ class TranslationTest {
     @Test fun cacheKeyIncludesSourcePromptModelAndStableTargetButNotDisplayName() {
         assertEquals(request.matchKey, request.copy(target = target.copy(name = "Renamed")).matchKey)
         assertNotEquals(request.matchKey, request.copy(source = "不同").matchKey)
-        assertNotEquals(request.matchKey, request.copy(model = "MiniMax-M2.5").matchKey)
+        assertNotEquals(request.matchKey, request.copy(service = service.copy(model = "model-b")).matchKey)
         assertNotEquals(request.matchKey, request.copy(target = target.copy(prompt = "Other instruction")).matchKey)
         assertNotEquals(request.matchKey, request.copy(target = target.copy(id = "other")).matchKey)
     }
@@ -39,59 +40,55 @@ class TranslationTest {
         request.copy(source = "x".repeat(8000)).validate()
     }
 
-    @Test fun anthropicRequestSeparatesInstructionFromUntrustedText() {
-        val body = Json.parseToJsonElement(MiniMaxTranslator.requestBody(request)).jsonObject
-        assertEquals("MiniMax-M2.7", body["model"]!!.jsonPrimitive.content)
-        assertEquals(request.prompt, body["system"]!!.jsonPrimitive.content)
-        assertEquals(request.source, body["messages"]!!.jsonArray[0].jsonObject["content"]!!.jsonPrimitive.content)
-        assertEquals(false, body["stream"]!!.jsonPrimitive.boolean)
-        assertEquals("disabled", body["thinking"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+    @Test fun requestSeparatesInstructionFromUntrustedTextAndIsNotStoredRemotely() {
+        val body = Json.parseToJsonElement(ModelClient.requestBody(service, "Rules", listOf(AskTurn(true, "Text")))).jsonObject
+        assertEquals("model-a", body["model"]!!.jsonPrimitive.content)
+        assertEquals("Rules", body["instructions"]!!.jsonPrimitive.content)
+        assertEquals("Text", body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content)
+        assertFalse(body["store"]!!.jsonPrimitive.boolean)
+        assertNull(body["reasoning"])
+        val low = Json.parseToJsonElement(ModelClient.requestBody(service.copy(effort = ReasoningEffort.LOW), "", emptyList())).jsonObject
+        assertEquals("low", low["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
     }
 
     @Test fun askTrimsOldestExchangesAndKeepsTurnOrder() {
         val long = "x".repeat(AskRequest.MAX_CONTEXT / 2)
         val history = listOf(AskTurn(true, long), AskTurn(false, long), AskTurn(true, "q2"), AskTurn(false, "a2"))
-        val ask = AskRequest.of(history, "q3", "MiniMax-M2.7")
+        val ask = AskRequest.of(history, "q3", service)
         assertEquals(listOf("q2", "a2", "q3"), ask.turns.map { it.text })
         ask.validate()
         expectFailure(TranslationFailure.INVALID_REQUEST) { ask.copy(turns = ask.turns.dropLast(1)).validate() }
 
-        val body = Json.parseToJsonElement(MiniMaxTranslator.requestBody(ask.model, AskRequest.SYSTEM,
-            ask.turns.map { it.fromUser to it.text })).jsonObject
-        assertEquals(listOf("user", "assistant", "user"),
-            body["messages"]!!.jsonArray.map { it.jsonObject["role"]!!.jsonPrimitive.content })
+        val input = Json.parseToJsonElement(ModelClient.requestBody(service, AskRequest.SYSTEM, ask.turns)).jsonObject["input"]!!.jsonArray
+            .map { it.jsonObject }
+        assertEquals(listOf("user", "assistant", "user"), input.map { it["role"]!!.jsonPrimitive.content })
+        assertEquals("completed", input[1]["status"]!!.jsonPrimitive.content)
+        assertEquals("output_text", input[1]["content"]!!.jsonArray.single().jsonObject["type"]!!.jsonPrimitive.content)
     }
 
-    @Test fun flashModelKeepsRequiredThinking() {
-        val body = Json.parseToJsonElement(MiniMaxTranslator.requestBody(request.copy(model = "MiniMax-M3.1-Flash"))).jsonObject
-        assertEquals("adaptive", body["thinking"]!!.jsonObject["type"]!!.jsonPrimitive.content)
-        assertEquals("low", body["output_config"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
+    @Test fun answerExcludesReasoning() {
+        val reasoning = """{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"private thought"}]}"""
+        assertEquals("Hello", ModelClient.parseResponse(response(output = "$reasoning,${message()}")).text)
     }
 
-    @Test fun separatesReasoningAndText() {
-        val result = MiniMaxTranslator.parseResponse(response("end_turn", """{"type":"thinking","thinking":"private thought"},{"type":"text","text":"Hello"}"""))
-        assertEquals("Hello", result.text)
-        assertEquals("private thought", result.reasoning)
-    }
-
-    @Test fun rejectsTruncatedRefusedToolAndMissingFinish() {
-        listOf("max_tokens", "tool_use", "stop_sequence", "refusal", "pause_turn", "").forEach { stop ->
-            expectFailure(TranslationFailure.INCOMPLETE) { MiniMaxTranslator.parseResponse(response(stop)) }
-        }
-        expectFailure(TranslationFailure.PROVIDER) { MiniMaxTranslator.parseResponse("{broken") }
-        expectFailure(TranslationFailure.PROVIDER) { MiniMaxTranslator.parseResponse(response("end_turn", """{"type":"text","text":null}""")) }
-        expectFailure(TranslationFailure.PROVIDER) { MiniMaxTranslator.parseResponse("""{"type":"error","error":{"message":"secret"}}""") }
-        expectFailure(TranslationFailure.EMPTY_RESPONSE) { MiniMaxTranslator.parseResponse(response("end_turn", """{"type":"thinking","thinking":"only thought"}""")) }
-        expectFailure(TranslationFailure.INCOMPLETE) { MiniMaxTranslator.parseResponse(response("end_turn", """{"type":"text","text":"<think>unfinished"}""")) }
+    @Test fun rejectsTruncatedRefusedFailedAndEmptyAnswers() {
+        fun rejects(kind: TranslationFailure, raw: String) = expectFailure(kind) { ModelClient.parseResponse(raw) }
+        rejects(TranslationFailure.INCOMPLETE, response(status = "incomplete"))
+        rejects(TranslationFailure.INCOMPLETE, response(output = message("""{"type":"refusal","refusal":"No"}""")))
+        rejects(TranslationFailure.INCOMPLETE, response(output = message("""{"type":"output_text","text":"<think>unfinished"}""")))
+        rejects(TranslationFailure.EMPTY_RESPONSE, response(output = ""))
+        rejects(TranslationFailure.PROVIDER, response(status = "failed"))
+        rejects(TranslationFailure.PROVIDER, """{"error":{"message":"secret"}}""")
+        rejects(TranslationFailure.PROVIDER, "{broken")
     }
 
     @Test fun credentialsAreNotSentInBodyAndRedirectsDisabled() = runBlocking {
-        val connection = FakeConnection(response("end_turn"))
+        val connection = FakeConnection(response())
         val token = "secret-token".toCharArray()
         val result = client(connection, token).translate(request)
         assertEquals("Hello", result.text)
-        assertEquals("secret-token", connection.getRequestProperty("x-api-key"))
-        assertEquals("2023-06-01", connection.getRequestProperty("anthropic-version"))
+        assertEquals("https://api.example.com/v1/responses", requested)
+        assertEquals("Bearer secret-token", connection.getRequestProperty("Authorization"))
         assertFalse(connection.output.toString("UTF-8").contains("secret-token"))
         assertFalse(connection.instanceFollowRedirects)
         assertTrue(token.all { it == '\u0000' })
@@ -99,7 +96,7 @@ class TranslationTest {
     }
 
     @Test fun transportErrorDoesNotExposeTokenOrRawCause() = runBlocking {
-        val connection = FakeConnection(response("end_turn"), status = 401)
+        val connection = FakeConnection(response(), status = 401)
         try { client(connection).translate(request); fail() } catch (error: TranslationException) {
             assertEquals(TranslationFailure.AUTH, error.kind)
             assertNull(error.cause)
@@ -107,26 +104,21 @@ class TranslationTest {
         }
     }
 
-    @Test fun missingTokenDoesNotOpenNetworkAndInvalidTokensAreNeverStored() = runBlocking {
-        var opened = false
-        var stored = ""
-        val translator = MiniMaxTranslator({ null }, { stored = it }, {}, { false }, {
-            opened = true
-            FakeConnection(response("end_turn"))
-        })
-        assertFalse(translator.hasToken())
-        try { translator.translate(request); fail() } catch (error: TranslationException) {
-            assertEquals(TranslationFailure.MISSING_TOKEN, error.kind)
+    @Test fun onlyTheBuiltInServiceRequiresAKeyAndUnreadableKeysStopTheRequest() = runBlocking {
+        val connection = FakeConnection(response())
+        fun client(saved: Boolean) = ModelClient({ saved }, { null }, { requested = it; connection })
+        listOf(client(false) to request.copy(service = ModelService.MINIMAX), client(true) to request).forEach { (client, blocked) ->
+            try { client.translate(blocked); fail() } catch (error: TranslationException) {
+                assertEquals(TranslationFailure.MISSING_TOKEN, error.kind)
+            }
         }
-        assertFalse(opened)
-        expectFailure(TranslationFailure.INVALID_REQUEST) { translator.saveToken("secret\nheader") }
-        assertEquals("", stored)
-        translator.saveToken("  valid-token  ")
-        assertEquals("valid-token", stored)
+        assertEquals("", requested)
+        assertEquals("Hello", client(false).translate(request).text)
+        assertNull(connection.getRequestProperty("Authorization"))
     }
 
     @Test fun cancellationDisconnectsAnInFlightRequest() = runBlocking {
-        val connection = FakeConnection(response("end_turn"), block = true)
+        val connection = FakeConnection(response(), block = true)
         val job = launch(Dispatchers.Default) { client(connection).translate(request) }
         assertTrue(withContext(Dispatchers.IO) { connection.started.await(3, TimeUnit.SECONDS) })
         job.cancelAndJoin()
@@ -135,25 +127,30 @@ class TranslationTest {
     }
 
     @Test fun totalTimeoutDisconnectsAndNeverReturnsPartialSuccess() = runBlocking {
-        val connection = FakeConnection(response("end_turn"), block = true)
+        val connection = FakeConnection(response(), block = true)
         try { client(connection, timeout = 100).translate(request); fail() } catch (error: TranslationException) {
             assertEquals(TranslationFailure.TIMEOUT, error.kind)
             assertTrue(connection.disconnected)
         }
     }
 
-    private fun response(stop: String, blocks: String = """{"type":"text","text":"Hello"}""") =
-        """{"type":"message","role":"assistant","stop_reason":"$stop","content":[$blocks]}"""
+    private fun message(part: String = """{"type":"output_text","text":"Hello","annotations":[]}""") =
+        """{"type":"message","role":"assistant","status":"completed","content":[$part]}"""
+
+    private fun response(status: String = "completed", output: String = message()) =
+        """{"object":"response","status":"$status","error":null,"output":[$output]}"""
+
+    private var requested = ""
 
     private fun expectFailure(kind: TranslationFailure, block: () -> Unit) {
         try { block(); fail("Expected $kind") } catch (error: TranslationException) { assertEquals(kind, error.kind) }
     }
 
     private fun client(connection: FakeConnection, token: CharArray = "secret-token".toCharArray(), timeout: Long = 45000) =
-        MiniMaxTranslator({ token }, {}, {}, { true }, { connection }, timeout)
+        ModelClient({ true }, { token }, { requested = it; connection }, timeout)
 
     private class FakeConnection(private val response: String, private val status: Int = 200, private val block: Boolean = false) :
-        HttpURLConnection(URL("https://api.minimaxi.com/anthropic/v1/messages")) {
+        HttpURLConnection(URL("https://api.example.com/v1/responses")) {
         val output = ByteArrayOutputStream()
         val started = CountDownLatch(1)
         private val released = CountDownLatch(1)

@@ -192,6 +192,7 @@ fun SettingsScreen(
             }
 
             if (translationState != null && translationActions != null) {
+                ModelServices(translationState, translationActions)
                 TranslationSettings(translationState, translationActions)
             }
 
@@ -325,7 +326,7 @@ fun SettingsScreen(
 
             SettingsSection("隐私 · PRIVACY") {
                 SettingNote(
-                    "按键仅在内存中处理，不记录文本输入。剪贴板历史默认关闭，开启后保存在本机。主动翻译时，原文与目标语言提示发送至 MiniMax 中国站；连接测试也会联网。语音转文字仅在点击开始后使用麦克风，点击完成并转写才上传录音至 MiniMax 中国站，不后台录音，不保存转写历史。临时录音在转写成功、取消录音或关闭语音页后清理。Token 在本机加密保存，不包含在配置导出或备份中。应用不申请通讯录或位置权限；共享存储权限仅供文件夹同步使用。",
+                    "按键仅在内存中处理，不记录文本输入。剪贴板历史默认关闭，开启后保存在本机。翻译、问答、口述整理和语音指令只在你使用时，把相应文字与提示发送给选中的模型服务；获取模型和连接测试也会联网。语音转文字仅在点击开始后使用麦克风，点击完成并转写才上传录音至 MiniMax 中国站，不后台录音，不保存转写历史。临时录音在转写成功、取消录音或关闭语音页后清理。API Key 与 Token 在本机加密保存，不包含在配置导出或备份中。应用不申请通讯录或位置权限；共享存储权限仅供文件夹同步使用。",
                     color = c.inkMid,
                 )
             }

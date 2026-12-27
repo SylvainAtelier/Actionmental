@@ -1,8 +1,9 @@
 package com.actionmental
 
+import com.actionmental.core.translate.ModelService
 import com.actionmental.core.translate.TranslationException
 import com.actionmental.core.translate.TranslationFailure
-import com.actionmental.platform.MiniMaxTranslator
+import com.actionmental.platform.ModelClient
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -13,45 +14,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TranslationModelsTest {
-    @Test fun draftUsesReadOnlyModelEndpointWithoutSavingOrLoadingStoredToken() = runBlocking {
-        val connection = FakeConnection(page("MiniMax-M3"))
-        var stored = false
-        var loaded = false
-        val translator = MiniMaxTranslator(
-            { loaded = true; "saved-token".toCharArray() }, { stored = true }, {}, { true },
-            { error("Chat endpoint must not be used") },
-            openModelsConnection = { connection },
-        )
-        assertEquals("https://api.minimaxi.com/anthropic/v1/models", MiniMaxTranslator.MODELS_ENDPOINT)
-        assertEquals(listOf("MiniMax-M3"), translator.listModels("  draft-token  "))
-        assertFalse(stored)
-        assertFalse(loaded)
+    private val service = ModelService("custom", "Custom", "https://api.example.com/v1", "model-a")
+
+    @Test fun draftKeyIsUsedInsteadOfTheStoredOne() = runBlocking {
+        val connection = FakeConnection(page("model-b"))
+        var requested = ""
+        val client = ModelClient({ true }, { error("The stored key must not be read") }, { requested = it; connection })
+        assertEquals(listOf("model-b"), client.listModels(service, "draft-token"))
+        assertEquals("https://api.example.com/v1/models", requested)
         assertEquals("GET", connection.requestMethod)
-        assertEquals("draft-token", connection.getRequestProperty("x-api-key"))
-        assertFalse(connection.doOutput)
+        assertEquals("Bearer draft-token", connection.getRequestProperty("Authorization"))
         assertFalse(connection.instanceFollowRedirects)
         assertTrue(connection.disconnected)
     }
 
-    @Test fun loadsAllPagesAndDeduplicatesWithoutSelectingOrProbingModels() = runBlocking {
-        val cursors = mutableListOf<String?>()
-        val tokens = mutableListOf<CharArray>()
-        val translator = MiniMaxTranslator(
-            { "saved-token".toCharArray().also { tokens.add(it) } }, {}, {}, { true },
-            { error("No chat probes") },
-            openModelsConnection = { cursor ->
-                cursors.add(cursor)
-                if (cursor == null) FakeConnection(page("model-a", more = true))
-                else FakeConnection("""{"data":[{"id":"model-a","type":"model"},{"id":"model-b","type":"model"}],"has_more":false,"last_id":"model-b"}""")
-            },
-        )
-        assertEquals(listOf("model-a", "model-b"), translator.listModels())
-        assertEquals(listOf(null, "model-a"), cursors)
-        assertTrue(tokens.all { token -> token.all { it == '\u0000' } })
-    }
-
-    @Test fun emptySuccessfulListIsNotReplacedWithStaticReferences() = runBlocking {
-        assertEquals(emptyList<String>(), client(FakeConnection("""{"data":[],"has_more":false,"last_id":null}""")).listModels())
+    @Test fun unusableIdsAreLeftOutOfTheList() {
+        assertEquals(listOf("model-a"), ModelClient.parseModels("""{"object":"list","data":[{"id":"model-a"},{"id":"bad id"},{"id":12},{"id":"model-a"}]}"""))
     }
 
     @Test fun failuresAreTypedAndNeverExposeRawProviderBodies() = runBlocking {
@@ -61,7 +39,7 @@ class TranslationModelsTest {
             501 to TranslationFailure.MODELS_UNSUPPORTED, 429 to TranslationFailure.RATE_LIMIT,
             302 to TranslationFailure.HTTP, 500 to TranslationFailure.HTTP,
         ).forEach { (status, kind) ->
-            try { client(FakeConnection("secret-token provider response", status)).listModels(); fail() }
+            try { client(FakeConnection("secret-token provider response", status)).listModels(service); fail() }
             catch (error: TranslationException) {
                 assertEquals(kind, error.kind)
                 assertNull(error.cause)
@@ -70,39 +48,9 @@ class TranslationModelsTest {
         }
     }
 
-    @Test fun missingOrInvalidDraftDoesNotOpenNetwork() = runBlocking {
-        var opened = false
-        val translator = MiniMaxTranslator(
-            { null }, {}, {}, { false }, { error("No chat") },
-            openModelsConnection = { opened = true; FakeConnection(page("model-a")) },
-        )
-        for (draft in listOf(null, "", "bad\nheader")) {
-            try { translator.listModels(draft); fail() }
-            catch (error: TranslationException) {
-                assertEquals(if (draft == null) TranslationFailure.MISSING_TOKEN else TranslationFailure.INVALID_REQUEST, error.kind)
-            }
-        }
-        assertFalse(opened)
-    }
-
-    @Test fun malformedResponsesAndCursorLoopsNeverReturnPartialLists() = runBlocking {
-        listOf(
-            "{broken", """{"error":{"message":"secret-token"}}""",
-            """{"data":[{"id":"bad\nheader","type":"model"}],"has_more":false}""",
-            """{"data":[{"id":12,"type":"model"}],"has_more":false}""",
-            """{"data":[{"id":"model-a","type":"model"}],"has_more":true}""",
-            """{"data":[],"has_more":true,"last_id":"model-a"}""",
-        ).forEach { body ->
-            try { client(FakeConnection(body)).listModels(); fail() }
-            catch (error: TranslationException) { assertEquals(TranslationFailure.PROVIDER, error.kind) }
-        }
-        try { client(FakeConnection(page("model-a", more = true))).listModels(); fail() }
-        catch (error: TranslationException) { assertEquals(TranslationFailure.PROVIDER, error.kind) }
-    }
-
     @Test fun cancellationDisconnectsModelRequest() = runBlocking {
         val connection = FakeConnection(page("model-a"), block = true)
-        val job = launch(Dispatchers.Default) { client(connection).listModels("draft-token") }
+        val job = launch(Dispatchers.Default) { client(connection).listModels(service, "draft-token") }
         assertTrue(withContext(Dispatchers.IO) { connection.started.await(3, TimeUnit.SECONDS) })
         job.cancelAndJoin()
         assertTrue(job.isCancelled)
@@ -111,21 +59,18 @@ class TranslationModelsTest {
 
     @Test fun timeoutDisconnectsModelRequest() = runBlocking {
         val connection = FakeConnection(page("model-a"), block = true)
-        try { client(connection, timeout = 100).listModels(); fail() }
+        try { client(connection, timeout = 100).listModels(service); fail() }
         catch (error: TranslationException) { assertEquals(TranslationFailure.TIMEOUT, error.kind) }
         assertTrue(connection.disconnected)
     }
 
-    private fun page(id: String, more: Boolean = false) =
-        """{"data":[{"id":"$id","type":"model"}],"has_more":$more,"last_id":"$id"}"""
+    private fun page(id: String) = """{"object":"list","data":[{"id":"$id","object":"model"}]}"""
 
-    private fun client(connection: FakeConnection, timeout: Long = 45000) = MiniMaxTranslator(
-        { "secret-token".toCharArray() }, {}, {}, { true }, { error("No chat probes") }, timeout,
-        openModelsConnection = { connection },
-    )
+    private fun client(connection: FakeConnection, timeout: Long = 45000) =
+        ModelClient({ true }, { "secret-token".toCharArray() }, { connection }, timeout)
 
     private class FakeConnection(private val body: String, private val status: Int = 200, private val block: Boolean = false) :
-        HttpURLConnection(URL(MiniMaxTranslator.MODELS_ENDPOINT)) {
+        HttpURLConnection(URL("https://api.example.com/v1/models")) {
         val started = CountDownLatch(1)
         private val released = CountDownLatch(1)
         @Volatile var disconnected = false

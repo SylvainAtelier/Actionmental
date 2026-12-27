@@ -12,23 +12,22 @@ import java.io.File
 class TranslationHistoryStoreTest {
     @get:Rule val temporary = TemporaryFolder()
     private val language = TranslationLanguage("en", "English", "Translate into English.")
-    private fun request(source: String = "你好") = TranslationRequest(source, language, "MiniMax-M2.7")
+    private fun request(source: String = "你好") = TranslationRequest(source, language, ModelService.MINIMAX)
     private fun historyFile() = File(temporary.root, "no-backup/history.json")
 
-    @Test fun survivesRestartAndStoresExactSnapshotWithoutReasoningOrCredentials() = runBlocking {
+    @Test fun survivesRestartAndStoresExactSnapshot() = runBlocking {
         val file = historyFile()
         val store = TranslationHistoryStore(file)
-        store.record(request(), TranslationResult("Hello", "private reasoning"), 1234)
+        store.record(request(), TranslationResult("Hello"), 1234)
         val restarted = TranslationHistoryStore(file)
         val entry = restarted.recent().single()
         assertEquals("Hello", entry.result)
         assertEquals(request().prompt, entry.prompt)
-        assertEquals("MiniMax-M2.7", entry.model)
+        assertEquals(ModelService.MINIMAX.model, entry.model)
         assertEquals("你好", entry.source)
         assertEquals("en", entry.targetId)
         assertEquals("English", entry.targetName)
         assertEquals(1234L, entry.createdAtMs)
-        assertFalse(file.readText().contains("private reasoning"))
         assertEquals(entry, restarted.findMatch(request()))
     }
 
@@ -49,7 +48,7 @@ class TranslationHistoryStoreTest {
     @Test fun matchingRequiresSamePromptModelSourceAndTargetId() = runBlocking {
         val store = TranslationHistoryStore(historyFile())
         store.record(request(), TranslationResult("Hello"))
-        assertNull(store.findMatch(request().copy(model = "other")))
+        assertNull(store.findMatch(request().copy(service = ModelService.MINIMAX.copy(model = "other"))))
         assertNull(store.findMatch(request("other source")))
         assertNull(store.findMatch(request().copy(target = language.copy(prompt = "new prompt"))))
         assertNull(store.findMatch(request().copy(target = language.copy(id = "new id"))))

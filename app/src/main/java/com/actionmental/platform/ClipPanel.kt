@@ -148,6 +148,7 @@ class ClipPanel(
     private val onCopyTranslation: suspend (String) -> Boolean = { false },
     private val translationConfigured: () -> Boolean = { true },
     private val onOpenTranslationSettings: () -> Unit = {},
+    private val onSelectService: (String) -> Unit = {},
     /** null hides every speech entry: the page needs a recognizer and its preferences. */
     private val speech: SpeechServices? = null,
     /** A field was focused when the panel opened and the system can write into it. */
@@ -1121,6 +1122,8 @@ class ClipPanel(
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     typeface = Typeface.MONOSPACE
                     isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                    maxWidth = dp(context, 180f).toInt()
                     setPadding(dp(context, 16f).toInt(), 0, 0, 0)
                 })
             }
@@ -1150,6 +1153,7 @@ class ClipPanel(
             val cached = translationDraft
             if (cached != null) {
                 translationPage = cached
+                cached.showService(translationSettings().service)
                 cached.refresh()
                 showDetail(cached.view)
                 focusTranslationSource(cached)
@@ -1217,10 +1221,12 @@ class ClipPanel(
                 }, false)
             }
             page.onLanguage = { language -> selectTranslationTarget(page, language) }
+            page.showService(settings.service)
+            page.servicePicker = { anchor -> pickModelService(page, anchor) }
             showDetail(page.view)
             focusTranslationSource(page)
             if (!translationConfigured()) {
-                page.error = translate("尚未配置翻译密钥，请前往翻译设置；打开设置将离开当前输入目标")
+                page.error = translate("当前模型服务未填写 API Key，请切换服务或前往设置；打开设置将离开当前输入目标")
                 page.refresh()
             }
         }
@@ -1260,12 +1266,12 @@ class ClipPanel(
         val ask = page.ask ?: return
         returnTranslationInput(page)
         if (!translationConfigured()) {
-            ask.fail(translate("尚未配置翻译密钥，请前往翻译设置；打开设置将离开当前输入目标"))
+            ask.fail(translate("当前模型服务未填写 API Key，请切换服务或前往设置；打开设置将离开当前输入目标"))
             return
         }
         cancelAsk()
         val token = askRequest
-        val request = AskRequest.of(history, question, translationSettings().model)
+        val request = AskRequest.of(history, question, translationSettings().service)
         askJob = scope.launch {
             val result = try { Result.success(onAsk(request)) }
                 catch (cancelled: CancellationException) { throw cancelled }
@@ -1584,6 +1590,23 @@ class ClipPanel(
         page.refresh()
     }
 
+    /** A request in flight finishes on the service it was sent to; the pick applies from the next one. */
+    private fun pickModelService(page: ClipTranslatePage, anchor: View) {
+        val settings = translationSettings()
+        returnTranslationInput(page)
+        showPopup(anchor, settings.services.map { service ->
+            MenuEntry(service.name, trailing = service.model.takeIf { it != service.name }, checked = service.id == settings.service.id) {
+                onSelectService(service.id)
+                page.showService(service)
+                page.error = null
+                page.refresh()
+            }
+        } + MenuEntry(translate("管理模型服务…")) {
+            close()
+            onOpenTranslationSettings()
+        }, alignEnd = false, title = page.privacyNote, minWidthDp = 240f)
+    }
+
     private fun selectTextAction(page: ClipTranslatePage, action: TextAction) {
         if (page.inserting || page.action == action) return
         val target = page.targetFor(action)
@@ -1670,14 +1693,14 @@ class ClipPanel(
             return
         }
         if (!translationConfigured()) {
-            page.error = translate("尚未配置翻译密钥，请前往翻译设置；打开设置将离开当前输入目标")
+            page.error = translate("当前模型服务未填写 API Key，请切换服务或前往设置；打开设置将离开当前输入目标")
             page.refresh()
             return
         }
         val target = page.target ?: return
         cancelTranslation()
         val token = translationRequest
-        val request = TranslationRequest(page.source, target, translationSettings().model)
+        val request = TranslationRequest(page.source, target, translationSettings().service)
         val pageToken = page.state.beginRequest()
         page.error = null
         page.refresh()

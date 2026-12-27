@@ -50,7 +50,7 @@ class TranslationHistoryStore internal constructor(private val file: File) {
                 val key = request.matchKey
                 val existing = previous.records.firstOrNull { it.key == key }
                 val entry = TranslationHistoryEntry(existing?.entry?.id ?: previous.nextId,
-                    request.prompt, request.model, request.source, request.target.id, request.target.name, result.text, now)
+                    request.prompt, request.service.model, request.source, request.target.id, request.target.name, result.text, now)
                 val records = (listOf(Saved(key, entry)) + previous.records.filterNot { it.key == key }).take(50)
                 coroutineContext.ensureActive()
                 save(Snapshot(if (existing == null) Math.addExact(previous.nextId, 1L) else previous.nextId, records))

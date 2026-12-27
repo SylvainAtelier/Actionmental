@@ -32,6 +32,7 @@ import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.widget.TextViewCompat
 import com.actionmental.core.clip.ClipTranslationState
+import com.actionmental.core.translate.ModelService
 import com.actionmental.core.translate.TranslationHistoryEntry
 import com.actionmental.core.translate.TranslationLanguage
 import com.actionmental.core.translate.TranslationRequest
@@ -116,6 +117,8 @@ internal class ClipTranslatePage(
     /** Chosen from a chip (few languages) or from the popup that [languagePicker] opens (many). */
     var onLanguage: ((TranslationLanguage) -> Unit)? = null
     var languagePicker: ((View) -> Unit)? = null
+    /** Opens the list of saved model services; the pick applies to every mode of this page. */
+    var servicePicker: ((View) -> Unit)? = null
 
     private var narrow = true
     private var widthDp = 0f
@@ -185,6 +188,26 @@ internal class ClipTranslatePage(
         maxLines = 2
         ellipsize = TextUtils.TruncateAt.END
     }
+    private val serviceLine = TextView(context).apply {
+        setTextColor(colors.mid)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        isSingleLine = true
+    }
+    /** The whole title block opens the service list, so the target is far larger than the line it shows. */
+    private val titleBlock = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(context, 48)
+        isClickable = true
+        isFocusable = true
+        background = RippleDrawable(ColorStateList.valueOf(colors.ripple), null,
+            GradientDrawable().apply { cornerRadius = dp(context, 10).toFloat(); setColor(Color.WHITE) })
+        setPadding(dp(context, 4), 0, dp(context, 8), 0)
+        setOnClickListener { servicePicker?.invoke(this) }
+        addView(title)
+        addView(serviceLine)
+        addView(subtitle)
+    }
     /** One place for history in both modes: translations, or saved conversations while asking. */
     private val historyButton = compact(button(tr("历史记录"), ButtonStyle.TEXT) {
         val conversations = ask?.takeIf { asking }
@@ -201,12 +224,7 @@ internal class ClipTranslatePage(
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = dp(context, 48)
         addView(back)
-        addView(LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, dp(context, 8), 0)
-            addView(title)
-            addView(subtitle)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(titleBlock, LinearLayout.LayoutParams(0, -2, 1f))
         addView(historyButton, LinearLayout.LayoutParams(-2, -2))
         addView(settingsButton, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(context, 8) })
     }
@@ -635,17 +653,36 @@ internal class ClipTranslatePage(
         bottomBar.visibility = if (!inHeader && !historyExpanded && !asking) View.VISIBLE else View.GONE
     }
 
+    fun showService(service: ModelService) {
+        val drawable = view.context.getDrawable(com.actionmental.R.drawable.ic_panel_chevron_down)?.mutate()
+        drawable?.setBounds(0, 0, dp(14), dp(14))
+        drawable?.setTint(colors.mid)
+        // A compound drawable keeps the chevron visible when a long model name is cut.
+        serviceLine.setCompoundDrawablesRelative(null, null, drawable, null)
+        serviceLine.compoundDrawablePadding = dp(4)
+        serviceLine.ellipsize = TextUtils.TruncateAt.END
+        serviceLine.layoutParams = LinearLayout.LayoutParams(-2, -2)
+        serviceLine.text = service.label
+        titleBlock.contentDescription = tr("切换模型服务") + ": " + service.label
+    }
+
+    /** What leaves the device and when; shown under the title, or above the service list on a phone. */
+    val privacyNote: String get() = tr(when {
+        asking -> "发送时才联网 · 点复制时才写入剪贴板"
+        action == TextAction.TRANSLATE -> "点击翻译时才联网 · 点复制时才写入剪贴板"
+        else -> "点击处理时才联网 · 点复制时才写入剪贴板"
+    })
+
     /** The title names the current action, so the mode is never only implied by a highlighted chip. */
     private fun fitHeader() {
         val inHistory = narrow && historyExpanded
         val translating = action == TextAction.TRANSLATE
         setIfChanged(title, if (inHistory) tr("历史记录") else if (asking) tr("问答") else tr(action.label))
-        setIfChanged(subtitle, tr(when {
-            inHistory -> "仅保存在本机"
-            asking -> "发送时才联网 · 点复制时才写入剪贴板"
-            translating -> "点击翻译时才联网 · 点复制时才写入剪贴板"
-            else -> "点击处理时才联网 · 点复制时才写入剪贴板"
-        }))
+        setIfChanged(subtitle, if (inHistory) tr("仅保存在本机") else privacyNote)
+        // A phone has room for one line under the title; the service matters more there.
+        subtitle.visibility = if (inHistory || !narrow) View.VISIBLE else View.GONE
+        serviceLine.visibility = if (inHistory) View.GONE else View.VISIBLE
+        titleBlock.isEnabled = !inHistory && !inserting
         setIfChanged(sourceField, tr(if (translating) "输入或粘贴要翻译的原文" else "输入或粘贴要处理的文字"), hint = true)
         ViewCompat.setAccessibilityPaneTitle(view, tr(action.label))
         back.contentDescription = tr(if (inHistory) "返回翻译详情" else "返回列表")

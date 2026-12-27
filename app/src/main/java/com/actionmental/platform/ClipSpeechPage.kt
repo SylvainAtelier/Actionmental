@@ -683,7 +683,7 @@ internal class ClipSpeechPage(
                     when {
                         command != null -> haptic(true)
                         // Matching uses the translation key and model; say so instead of blaming the wording.
-                        attempt.isFailure -> report(tr("指令匹配失败：需要可用的翻译密钥和网络，请重新录音。"), error = true)
+                        attempt.isFailure -> report(tr("指令匹配失败：需要可用的模型服务和网络，请重新录音。"), error = true)
                         else -> report(tr("没有匹配到快捷操作，可换个说法重新录音。"), error = true)
                     }
                     return@launch

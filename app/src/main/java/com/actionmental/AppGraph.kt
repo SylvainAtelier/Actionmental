@@ -125,7 +125,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
-import com.actionmental.platform.MiniMaxTranslator
+import com.actionmental.platform.ModelClient
 import com.actionmental.data.TranslationHistoryStore
 import com.actionmental.data.AskHistoryStore
 import com.actionmental.core.translate.TranslationResult
@@ -165,7 +165,9 @@ class AppGraph private constructor(context: Context) {
     private val appStore = AppStore(context)
 
     val settingsRepository = SettingsRepository(appStore, scope)
-    val miniMaxTranslator = MiniMaxTranslator(appContext)
+    val secretStore = SecretStore(context)
+    val modelClient = ModelClient(secretStore)
+    private val modelService get() = settingsRepository.settings.value.translation.service
 
     /** Speech to text runs inside the clipboard panel; these outlive any one panel. */
     val miniMaxSpeech = MiniMaxSpeechRecognizer(appContext)
@@ -173,10 +175,11 @@ class AppGraph private constructor(context: Context) {
 
     /** null when tidying is unavailable or fails: the raw transcript is then used unchanged. */
     private suspend fun tidyDictation(text: String): String? {
-        if (!miniMaxTranslator.hasToken() || text.length > TranslationRequest.MAX_SOURCE) return null
+        val service = modelService
+        if (!modelClient.isReady(service) || text.length > TranslationRequest.MAX_SOURCE) return null
         return try {
-            miniMaxTranslator.translate(TranslationRequest(text, TextAction.DICTATION,
-                settingsRepository.settings.value.translation.model)).text.trim().takeIf { it.isNotEmpty() }
+            modelClient.translate(TranslationRequest(text, TextAction.DICTATION, service))
+                .text.trim().takeIf { it.isNotEmpty() }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) { null }
@@ -197,8 +200,7 @@ class AppGraph private constructor(context: Context) {
         val candidates = shortcuts.mapIndexed { index, shortcut ->
             VoiceCommand.Candidate((index + 1).toString(), DesktopName.of(shortcut, ::translate), translate(shortcut.action.label))
         }
-        val reply = miniMaxTranslator.translate(TranslationRequest(text, VoiceCommand.target(candidates),
-            settingsRepository.settings.value.translation.model)).text
+        val reply = modelClient.translate(TranslationRequest(text, VoiceCommand.target(candidates), modelService)).text
         val hit = VoiceCommand.parse(reply, candidates) ?: return null
         val shortcut = shortcuts[hit.id.toInt() - 1]
         return SpeechCommand(shortcut.id, hit.name, shortcut.combo.toString())
@@ -239,7 +241,6 @@ class AppGraph private constructor(context: Context) {
     val termux = TermuxBackend(context, translate = { text ->
         AppTranslations.translate(text, settingsRepository.settings.value.language)
     })
-    private val secretStore = SecretStore(context)
     val syncBackend = SyncBackend(
         context,
         secretStore,
@@ -536,7 +537,10 @@ class AppGraph private constructor(context: Context) {
         onShown = accessibility::markOverlayShown,
         onInputReturned = accessibility::markInputBorrowed,
         translationSettings = { settingsRepository.settings.value.translation },
-        translationConfigured = miniMaxTranslator::hasToken,
+        translationConfigured = { modelClient.isReady(modelService) },
+        onSelectService = { id ->
+            scope.launch { settingsRepository.update { it.copy(translation = it.translation.copy(activeServiceId = id)) } }
+        },
         onTranslate = { request, force ->
             val cached = if (force) null else try {
                 translationHistoryStore.findMatch(request)
@@ -544,7 +548,7 @@ class AppGraph private constructor(context: Context) {
                 throw cancelled
             } catch (_: Exception) { null }
             if (cached != null) TranslationResult(cached.result) else {
-                val result = miniMaxTranslator.translate(request)
+                val result = modelClient.translate(request)
                 try {
                     translationHistoryStore.record(request, result)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -588,7 +592,7 @@ class AppGraph private constructor(context: Context) {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(MainActivity.EXTRA_TRANSLATION_SETTINGS, true))
         },
-        onAsk = miniMaxTranslator::ask,
+        onAsk = modelClient::ask,
         askHistory = askHistoryStore::recent,
         onSaveConversation = askHistoryStore::save,
         onDeleteConversation = askHistoryStore::delete,

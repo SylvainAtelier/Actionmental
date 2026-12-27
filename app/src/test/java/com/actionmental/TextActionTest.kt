@@ -1,6 +1,7 @@
 package com.actionmental
 
 import com.actionmental.core.clip.ClipTranslationState
+import com.actionmental.core.translate.ModelService
 import com.actionmental.core.translate.TextAction
 import com.actionmental.core.translate.TranslationHistoryEntry
 import com.actionmental.core.translate.TranslationRequest
@@ -17,11 +18,11 @@ class TextActionTest {
 
     @Test fun actionsUseInPlaceRulesWhileTranslationKeepsItsOwn() {
         val polish = TextAction.POLISH.target("Polish")!!
-        val prompt = TranslationRequest("text", polish, "m").prompt
+        val prompt = TranslationRequest("text", polish, ModelService.MINIMAX).prompt
         assertTrue(prompt.endsWith(TranslationRequest.ACTION_RULES))
         assertFalse(prompt.contains("target language"))
-        assertTrue(TranslationRequest("text", english, "m").prompt.endsWith(TranslationRequest.RULES))
-        assertTrue(TranslationRequest("text", TextAction.DICTATION, "m").prompt.endsWith(TranslationRequest.ACTION_RULES))
+        assertTrue(TranslationRequest("text", english, ModelService.MINIMAX).prompt.endsWith(TranslationRequest.RULES))
+        assertTrue(TranslationRequest("text", TextAction.DICTATION, ModelService.MINIMAX).prompt.endsWith(TranslationRequest.ACTION_RULES))
     }
 
     @Test fun customActionNeedsAnInstructionWithinLimits() {
@@ -39,7 +40,7 @@ class TextActionTest {
 
     @Test fun historyRestoresAnActionWithItsOwnInstruction() {
         val custom = TextAction.CUSTOM.target("Custom", "Turn into a haiku")!!
-        val request = TranslationRequest("source", custom, "m")
+        val request = TranslationRequest("source", custom, ModelService.MINIMAX)
         val entry = TranslationHistoryEntry(1, request.prompt, "m", "source", custom.id, custom.name, "result", 0)
         assertEquals("Turn into a haiku", TranslationRequest.instructionOf(entry))
         val state = ClipTranslationState("", english)
@@ -61,8 +62,8 @@ class TextActionTest {
         val target = VoiceCommand.target(candidates)
         assertTrue(target.prompt.length <= 2000)
         assertTrue(target.prompt.contains("1 | Name 1 with / pipe | Detail"))
-        TranslationRequest("open the camera", target, "m").validate()
-        assertTrue(TranslationRequest("x", target, "m").prompt.endsWith(VoiceCommand.RULES))
+        TranslationRequest("open the camera", target, ModelService.MINIMAX).validate()
+        assertTrue(TranslationRequest("x", target, ModelService.MINIMAX).prompt.endsWith(VoiceCommand.RULES))
     }
 
     @Test fun voiceCommandReplyMustNameAKnownCandidate() {

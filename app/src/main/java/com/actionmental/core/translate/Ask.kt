@@ -14,10 +14,9 @@ data class AskConversation(val id: Long, val turns: List<AskTurn>, val updatedAt
 }
 
 /** A multi-turn question; [turns] alternate user/assistant and end with the user's question. */
-data class AskRequest(val turns: List<AskTurn>, val model: String) {
+data class AskRequest(val turns: List<AskTurn>, val service: ModelService) {
     fun validate() {
-        if (turns.size % 2 == 0 || turns.last().text.length > MAX_QUESTION || model.isBlank() || model.length > 128 ||
-            model.any { it.isISOControl() } ||
+        if (turns.size % 2 == 0 || turns.last().text.length > MAX_QUESTION || !service.valid ||
             turns.withIndex().any { (i, turn) -> turn.text.isBlank() || turn.fromUser != (i % 2 == 0) }
         ) throw TranslationException(TranslationFailure.INVALID_REQUEST)
     }
@@ -33,12 +32,12 @@ data class AskRequest(val turns: List<AskTurn>, val model: String) {
          * The conversation sent for [question]: earlier turns trimmed from the oldest whole exchange,
          * so the request always starts with a user turn and fits [MAX_CONTEXT].
          */
-        fun of(history: List<AskTurn>, question: String, model: String): AskRequest {
+        fun of(history: List<AskTurn>, question: String, service: ModelService): AskRequest {
             var earlier = history
             while (earlier.isNotEmpty() && earlier.sumOf { it.text.length } + question.length > MAX_CONTEXT) {
                 earlier = earlier.drop(2)
             }
-            return AskRequest(earlier + AskTurn(true, question), model)
+            return AskRequest(earlier + AskTurn(true, question), service)
         }
     }
 }
