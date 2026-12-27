@@ -171,7 +171,8 @@ class ShortcutEditorViewModel(application: Application) : AndroidViewModel(appli
     fun newHttpId(): String = java.util.UUID.randomUUID().toString()
     fun httpHasKey(request: Action.HttpRequest): Boolean = graph.httpBackend.hasKey(request)
     fun saveHttpKey(request: Action.HttpRequest, key: String) = graph.httpBackend.saveKey(request, key)
-    suspend fun testHttp(request: Action.HttpRequest, typedKey: String) = graph.httpBackend.call(request, typedKey)
+    suspend fun testHttp(request: Action.HttpRequest, input: String, typedKey: String) =
+        graph.httpBackend.fetch(request, input.ifBlank { null }, typedKey)
 
     // --- 编排 ---------------------------------------------------------------
     //

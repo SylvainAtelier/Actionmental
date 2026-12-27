@@ -90,6 +90,8 @@ import com.actionmental.platform.SettingsReader
 import com.actionmental.platform.SystemSettingsAccess
 import com.actionmental.platform.TermuxBackend
 import com.actionmental.platform.HttpBackend
+import com.actionmental.platform.HttpReply
+import com.actionmental.ui.ResponseActivity
 import com.actionmental.platform.TriggerHud
 import com.actionmental.platform.sync.SyncBackend
 import com.actionmental.platform.SecretStore
@@ -243,7 +245,14 @@ class AppGraph private constructor(context: Context) {
         secretStore,
         translate = { text -> AppTranslations.translate(text, settingsRepository.settings.value.language) },
     )
-    val httpBackend = HttpBackend(secretStore)
+    // 前台（结果页、编辑器）读得到系统剪贴板；后台读不到，退回历史里最新的一条
+    val httpBackend = HttpBackend(secretStore) {
+        runCatching {
+            appContext.getSystemService(android.content.ClipboardManager::class.java)
+                ?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(appContext)?.toString()
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: clipHistoryStore.search("", 1, pinned = false).firstOrNull()?.let { clipHistoryStore.fullText(it) }
+    }
     val appCatalog = AppCatalog(
         packages = packages,
         scope = scope,
@@ -656,15 +665,25 @@ class AppGraph private constructor(context: Context) {
      */
     private fun runShortcut(shortcut: Shortcut, fromDesktop: Boolean): Job = scope.launch {
         counters.action.incrementAndGet()
+        val action = shortcut.action
+        if (action is Action.HttpRequest && action.opensPage) {
+            // 结果页自己发请求、显示进度与结果，日志在 [fetchForPage] 里记
+            ResponseActivity.open(appContext, action)
+            return@launch
+        }
         if (settingsRepository.settings.value.triggerHud) {
             TriggerFeedback.starting(shortcut.action, ::translate)?.let(triggerHud::show)
         }
         val result = executor.execute(shortcut.action)
+        // 编排的最后一步要结果页：把它的响应交过去，不再叠一层提示
+        val paged = ((action as? Action.Sequence)?.steps?.lastOrNull() as? Action.HttpRequest)
+            ?.takeIf { it.showPage && result.succeeded }
+        paged?.let { ResponseActivity.open(appContext, it, HttpReply(result)) }
         lastActionResult.value = shortcut.displayLabel to result
         // 应用自己复制的内容（IP、端口）直接入历史：没有 Shizuku 时监听收不到它
         (result as? ActionResult.Ok)?.copied?.let { clipRecorder.offer(it, false, packageName) }
         val settings = settingsRepository.settings.value
-        if (settings.triggerHud || (fromDesktop && !result.succeeded)) {
+        if (paged == null && (settings.triggerHud || (fromDesktop && !result.succeeded))) {
             val feedback = TriggerFeedback.of(shortcut.action, result, ::translate)
                 ?: (result as? ActionResult.Failed)?.takeIf { fromDesktop }?.let {
                     TriggerFeedback(DesktopName.of(shortcut, ::translate), value = translate(it.message), failed = true)
@@ -689,6 +708,15 @@ class AppGraph private constructor(context: Context) {
             shortcut.displayLabel,
             result.message,
         )
+    }
+
+    /** 结果页发的请求：和快捷键执行记同一种日志。 */
+    suspend fun fetchForPage(request: Action.HttpRequest, input: String?): HttpReply {
+        val reply = httpBackend.fetch(request, input)
+        val result = reply.result
+        if (result.succeeded) eventLog.debug("action", request.label, request.technical + " · " + result.message)
+        else eventLog.error("action", request.label + " 执行失败", result.message)
+        return reply
     }
 
     /**

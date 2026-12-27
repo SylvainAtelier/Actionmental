@@ -11,4 +11,12 @@
         <item name="android:windowAnimationStyle">@null</item>
         <item name="android:backgroundDimEnabled">false</item>
     </style>
+
+    <!-- API 结果页：窗口透明，后面的应用压暗但仍看得见；面板本身由 Compose 画。 -->
+    <style name="Theme.Actionmental.Sheet" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.45</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
 </resources>

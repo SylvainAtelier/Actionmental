@@ -1,7 +1,6 @@
 package com.actionmental.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -15,10 +14,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
@@ -35,21 +32,21 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.actionmental.core.action.Action
-import com.actionmental.core.action.ActionResult
 import com.actionmental.core.http.HttpCall
+import com.actionmental.platform.HttpBackend
+import com.actionmental.platform.HttpReply
 import com.actionmental.ui.ShortcutEditorViewModel
 import com.actionmental.ui.components.AmChip
 import com.actionmental.ui.components.AmLabel
 import com.actionmental.ui.components.AmSecondaryButton
 import com.actionmental.ui.components.SettingDetails
-import com.actionmental.ui.components.StatusDot
+import com.actionmental.ui.components.SettingSwitch
 import com.actionmental.ui.i18n.Text
 import com.actionmental.ui.theme.AmShape
 import com.actionmental.ui.theme.AmSpace
 import com.actionmental.ui.theme.AmType
 import com.actionmental.ui.theme.amColors
 import kotlinx.coroutines.launch
-import androidx.compose.material3.Text as RawText
 
 /**
  * API 请求的配置。按做决定的顺序排：方法 → 网址 → 请求体 → 密钥，请求头这类少用的收在「高级」里。
@@ -75,7 +72,10 @@ fun HttpRequestSheet(
     var title by remember { mutableStateOf(current?.title.orEmpty()) }
     var key by remember { mutableStateOf("") }
     var testing by remember { mutableStateOf(false) }
-    var response by remember { mutableStateOf<ActionResult?>(null) }
+    var showPage by remember { mutableStateOf(current?.showPage ?: false) }
+    var timeout by remember { mutableStateOf((current?.timeoutSeconds ?: Action.HttpRequest.DEFAULT_TIMEOUT_SECONDS).toString()) }
+    var testInput by remember { mutableStateOf("") }
+    var response by remember { mutableStateOf<HttpReply?>(null) }
     val scope = rememberCoroutineScope()
 
     val request = Action.HttpRequest(
@@ -88,6 +88,9 @@ fun HttpRequestSheet(
         auth = auth,
         authName = authName.trim(),
         title = title.trim(),
+        showPage = showPage,
+        timeoutSeconds = timeout.toIntOrNull()?.coerceIn(1, HttpBackend.MAX_TIMEOUT_SECONDS)
+            ?: Action.HttpRequest.DEFAULT_TIMEOUT_SECONDS,
     )
     val problem = HttpCall.problem(request)
     val hasSavedKey = remember(id) { vm.httpHasKey(request) }
@@ -96,10 +99,10 @@ fun HttpRequestSheet(
 
     InputSheet(
         title = "API 请求",
-        subtitle = "按下快捷键时调用这个接口，2xx 算成功，响应显示在顶部提示里",
+        subtitle = "按下快捷键时调用这个接口，2xx 算成功，响应显示在顶部提示或结果页里",
         confirmText = "设为 API 请求",
         confirmEnabled = ready,
-        footnote = "API Key 只加密保存在本机，不进配置导出与备份；超时 15 秒",
+        footnote = "API Key 只加密保存在本机，不进配置导出与备份",
         onConfirm = {
             if (key.isNotEmpty()) vm.saveHttpKey(request, key)
             onConfirm(request)
@@ -131,6 +134,21 @@ fun HttpRequestSheet(
                         Spacer(Modifier.height(AmSpace.s2))
                         MultiLineField("请求体 · BODY", body, "{\"event\": \"synced\"}") { body = it }
                     }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "网址、请求头、请求体里可写 {{input}}（触发时输入）与 {{clipboard}}（当前剪贴板）",
+                        style = AmType.data,
+                        color = c.inkMuted,
+                    )
+                    Spacer(Modifier.height(AmSpace.s1))
+                    SettingSwitch(
+                        title = "在结果页显示响应",
+                        description = if (request.needsInput) "含 {{input}} 的请求总是在结果页里输入并显示"
+                        else "关闭时只在顶部提示里显示几行结论",
+                        checked = request.opensPage,
+                        enabled = !request.needsInput,
+                        onCheckedChange = { showPage = it },
+                    )
 
                     Spacer(Modifier.height(AmSpace.s3))
                     AmLabel("API KEY")
@@ -171,19 +189,29 @@ fun HttpRequestSheet(
                         if (method.hasBody) {
                             LabeledField("内容类型 · CONTENT-TYPE", contentType, Action.HttpRequest.JSON) { contentType = it }
                         }
+                        LabeledField(
+                            "超时秒数",
+                            timeout,
+                            Action.HttpRequest.DEFAULT_TIMEOUT_SECONDS.toString(),
+                            keyboard = KeyboardType.Number,
+                        ) { value -> timeout = value.filter(Char::isDigit).take(3) }
                     }
                     LabeledField("名称 · 可选", title, "列表与提示里显示的名字，默认用主机名") { title = it }
                 }
             }
             val tester = @Composable { modifier: Modifier ->
                 Column(modifier) {
+                    if (request.needsInput) {
+                        LabeledField("测试输入", testInput, "代入 {{input}} 的内容") { testInput = it }
+                        Spacer(Modifier.height(AmSpace.s1))
+                    }
                     AmSecondaryButton(
                         if (testing) "正在请求…" else "测试请求",
                         onClick = {
                             testing = true
                             response = null
                             scope.launch {
-                                response = vm.testHttp(request, key)
+                                response = vm.testHttp(request, testInput, key)
                                 testing = false
                             }
                         },
@@ -230,9 +258,9 @@ private fun MultiLineField(label: String, value: String, placeholder: String, on
     }
 }
 
-/** 测试结果：状态码与耗时一行，成败带图形标记不只靠颜色；响应体原样等宽，过长在框内滚动。 */
+/** 测试结果：不保存，只为在保存前看一眼接口回了什么。 */
 @Composable
-private fun ResponsePanel(testing: Boolean, response: ActionResult?) {
+private fun ResponsePanel(testing: Boolean, response: HttpReply?) {
     val c = amColors
     val shape = RoundedCornerShape(AmShape.key + 2.dp)
     Column(
@@ -250,35 +278,10 @@ private fun ResponsePanel(testing: Boolean, response: ActionResult?) {
             }
             response == null -> Text("测试结果会显示在这里，不会保存", style = AmType.secondary, color = c.inkMuted)
             else -> {
-                val ok = response is ActionResult.Ok
-                val (detail, output) = when (response) {
-                    is ActionResult.Ok -> response.detail to response.output
-                    is ActionResult.Failed -> response.detail to response.output
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    StatusDot(if (ok) c.ok else c.accent)
-                    Text(
-                        if (response is ActionResult.Failed) response.reason.message else "成功",
-                        style = AmType.body,
-                        color = if (ok) c.ok else c.accent,
-                    )
-                }
-                if (detail.isNotBlank()) {
-                    Spacer(Modifier.height(2.dp))
-                    Text(detail, style = AmType.data, color = c.ink)
-                }
-                if (output != null) {
-                    Spacer(Modifier.height(AmSpace.s1))
-                    RawText(
-                        output,
-                        style = AmType.data,
-                        color = c.inkMid,
-                        modifier = Modifier
-                            .heightIn(max = 220.dp)
-                            .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState()),
-                    )
-                }
+                ResponseStatus(response.result)
+                Spacer(Modifier.height(AmSpace.s1))
+                // 和结果页是同一个正文：测试时看到的就是触发时看到的
+                ResponseBody(response, wide = false, modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp))
             }
         }
     }

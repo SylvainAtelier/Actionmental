@@ -374,6 +374,9 @@ sealed interface Action {
      * API Key 不在这里（见 SecretStore，按 [secretKey] 存）：动作会进 DataStore 与配置导出。
      * [auth] 决定密钥放在哪：Bearer 头、[authName] 指定的请求头，或 [authName] 指定的查询参数。
      * [headers] 每行一条 `名称: 值`。
+     *
+     * 网址、请求头、请求体里可写 [INPUT]（触发时输入）与 [CLIPBOARD]（当前剪贴板），发出前按所在位置转义后代入。
+     * [showPage] 把响应摆进结果页而不是顶部提示；要输入的请求没有别处可填，一律走结果页。
      */
     @Serializable
     @SerialName("http")
@@ -387,6 +390,8 @@ sealed interface Action {
         val auth: Auth = Auth.NONE,
         val authName: String = "",
         val title: String = "",
+        val showPage: Boolean = false,
+        val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
     ) : Action {
         enum class Method {
             GET, POST, PUT, PATCH, DELETE, HEAD;
@@ -404,6 +409,11 @@ sealed interface Action {
         val secretKey: String get() = "http." + id
         val host: String get() = url.substringAfter("://").substringBefore('/').substringBefore('?')
         val displayName: String get() = title.ifBlank { host.ifBlank { url } }
+        val needsInput: Boolean get() = uses(INPUT)
+        val usesClipboard: Boolean get() = uses(CLIPBOARD)
+        val opensPage: Boolean get() = showPage || needsInput
+
+        private fun uses(placeholder: String) = placeholder in url || placeholder in headers || placeholder in body
 
         override val category get() = ActionCategory.HTTP
         // 不用 ` · ` 隔开：中文界面会丢掉后面不含汉字的那一段
@@ -413,6 +423,9 @@ sealed interface Action {
 
         companion object {
             const val JSON = "application/json"
+            const val INPUT = "{{input}}"
+            const val CLIPBOARD = "{{clipboard}}"
+            const val DEFAULT_TIMEOUT_SECONDS = 15
         }
     }
 

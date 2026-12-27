@@ -52,6 +52,22 @@ class HttpSequenceActionTest {
     }
 
     @Test
+    fun placeholdersAreEscapedForWhereTheyLand() {
+        val call = HttpCall.of(
+            request.copy(
+                url = "https://h/q?code={{input}}",
+                method = Action.HttpRequest.Method.POST,
+                body = "{\"codes\":[\"{{input}}\"],\"note\":\"{{clipboard}}\"}",
+            ),
+            key = null,
+            input = "a b&c",
+            clipboard = "say \"hi\"\n",
+        )
+        assertEquals("https://h/q?code=a+b%26c", call.url)
+        assertEquals("{\"codes\":[\"a b&c\"],\"note\":\"say \\\"hi\\\"\\n\"}", call.body)
+    }
+
+    @Test
     fun headerLinesWithoutNameAreSkipped() {
         val parsed = HttpCall.parseHeaders("Accept: application/json\n\nbroken line\n: nameless\nX-A:  b:c ")
         assertEquals(listOf("Accept" to "application/json", "X-A" to "b:c"), parsed)

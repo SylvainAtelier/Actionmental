@@ -1,6 +1,7 @@
 package com.actionmental.core.http
 
 import com.actionmental.core.action.Action
+import kotlinx.serialization.json.JsonPrimitive
 import java.net.URLEncoder
 
 /** 一条 [Action.HttpRequest] 套上密钥之后真正发出去的样子。纯数据，便于校验与测试。 */
@@ -13,9 +14,17 @@ data class HttpCall(
     companion object {
         private const val MASK = "••••"
 
-        fun of(request: Action.HttpRequest, key: String?): HttpCall {
-            val headers = parseHeaders(request.headers).toMutableList()
-            var url = request.url.trim()
+        /**
+         * [input] 与 [clipboard] 代入占位符，按位置转义：网址与表单做 URL 编码，
+         * JSON 请求体按字符串内容转义（引号由用户自己写在占位符两边），请求头去掉换行。
+         */
+        fun of(request: Action.HttpRequest, key: String?, input: String? = null, clipboard: String? = null): HttpCall {
+            fun fill(text: String, escape: (String) -> String) = text
+                .replace(Action.HttpRequest.INPUT, escape(input.orEmpty()))
+                .replace(Action.HttpRequest.CLIPBOARD, escape(clipboard.orEmpty()))
+            val type = request.contentType.lowercase()
+            val headers = parseHeaders(fill(request.headers) { it.replace('\r', ' ').replace('\n', ' ') }).toMutableList()
+            var url = fill(request.url.trim(), ::encode)
             if (key != null) when (request.auth) {
                 Action.HttpRequest.Auth.NONE -> Unit
                 Action.HttpRequest.Auth.BEARER -> headers += "Authorization" to "Bearer $key"
@@ -26,7 +35,15 @@ data class HttpCall(
                     url = base + (if ('?' in base) "&" else "?") + pair + (fragment?.let { "#$it" } ?: "")
                 }
             }
-            val body = request.body.takeIf { request.method.hasBody && it.isNotEmpty() }
+            val body = request.body.takeIf { request.method.hasBody && it.isNotEmpty() }?.let { raw ->
+                fill(raw) { value ->
+                    when {
+                        "json" in type -> JsonPrimitive(value).toString().removeSurrounding("\"")
+                        "x-www-form-urlencoded" in type -> encode(value)
+                        else -> value
+                    }
+                }
+            }
             if (body != null && headers.none { it.first.equals("Content-Type", ignoreCase = true) }) {
                 headers += "Content-Type" to request.contentType.ifBlank { Action.HttpRequest.JSON }
             }

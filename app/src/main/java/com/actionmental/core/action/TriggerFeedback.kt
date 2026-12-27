@@ -1,5 +1,6 @@
 package com.actionmental.core.action
 
+import com.actionmental.core.http.ResponsePage
 import com.actionmental.core.sync.SyncConfig
 import com.actionmental.core.sync.SyncProgress
 import com.actionmental.core.sync.SyncReport
@@ -155,20 +156,24 @@ data class TriggerFeedback(
                 pending = true,
             )
 
-        /** 接口与编排的结果卡：结论靠右，响应体等宽排在下面，原样给，不过 [translate]。 */
+        /** 响应是 JSON 就给几行结论（中段截出来的半句话没法读），认不出结构才退回原文末尾。 */
+        private fun digest(output: String): String =
+            TermuxOutcome.tail(ResponsePage.parse(output)?.let { ResponsePage.of(it).summary() } ?: output, OUTPUT_LINES, OUTPUT_CHARS)
+
+        /** 接口与编排的结果卡：结论靠右，响应排在下面，原样给，不过 [translate]。 */
         private fun outcome(title: String, result: ActionResult, translate: (String) -> String) = when (result) {
             is ActionResult.Ok -> TriggerFeedback(
                 title,
                 succeeded = true,
                 meta = result.detail.ifBlank { null }?.let(translate),
-                output = result.output?.let { TermuxOutcome.tail(it, OUTPUT_LINES, OUTPUT_CHARS) },
+                output = result.output?.let(::digest),
             )
             is ActionResult.Failed -> TriggerFeedback(
                 title,
                 value = translate(result.reason.message),
                 failed = true,
                 meta = result.detail.ifBlank { null }?.let(translate),
-                output = result.output?.let { TermuxOutcome.tail(it, OUTPUT_LINES, OUTPUT_CHARS) },
+                output = result.output?.let(::digest),
             )
         }
 

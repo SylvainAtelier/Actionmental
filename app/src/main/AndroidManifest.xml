@@ -127,6 +127,18 @@
             android:taskAffinity=""
             android:theme="@style/Theme.Actionmental.Trampoline" />
 
+        <!-- API 请求的结果页：半透明地盖在当前应用上，关掉就回到原处，不进最近任务。 -->
+        <activity
+            android:name=".ui.ResponseActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.Actionmental.Sheet"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".service.KeyboardAccessibilityService"
             android:exported="true"
