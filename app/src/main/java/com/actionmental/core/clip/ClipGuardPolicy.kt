@@ -14,6 +14,11 @@ object ClipGuardPolicy {
     /** AppOpsManager.MODE_*。 */
     const val MODE_ALLOWED = 0
     const val MODE_IGNORED = 1
+
+    /**
+     * 这个 op 上等于拒读：ClipboardService 只认 [MODE_ALLOWED]。出厂默认是 allow，系统自己不写它，
+     * 只有旧版屏障「恢复」时写过，所以见到就改回 allow。
+     */
     const val MODE_DEFAULT = 3
 
     /** 按下粘贴键后放行多久：应用在处理这颗键时就读完了，留足慢机器的余量。 */
@@ -25,7 +30,7 @@ object ClipGuardPolicy {
     data class Plan(
         /** 要改成 ignore 的。 */
         val deny: Set<String>,
-        /** 要恢复默认的。 */
+        /** 要改回 allow 的。 */
         val release: Set<String>,
         /** 执行完之后由屏障管着的。 */
         val managed: Set<String>,
@@ -44,19 +49,21 @@ object ClipGuardPolicy {
         managed: Set<String>,
         modes: Map<String, Int>,
     ): Plan {
-        if (!enabled) return Plan(emptySet(), managed intersect installed, emptySet())
+        val stuck = installed.filterTo(mutableSetOf()) { modes[it] == MODE_DEFAULT }
+        if (!enabled) return Plan(emptySet(), (managed intersect installed) + stuck, emptySet())
         val targets = installed - allowed
         val deny = targets.filterTo(mutableSetOf()) { pkg ->
             val mode = modes[pkg] ?: return@filterTo false
             // 没管过却已是 ignore / errored：用户或 ROM 自己拒的，不接手
             if (pkg in managed) mode != MODE_IGNORED else mode == MODE_ALLOWED || mode == MODE_DEFAULT
         }
-        val release = managed intersect allowed intersect installed
+        val release = (managed intersect allowed intersect installed) + (stuck intersect allowed)
         return Plan(deny, release, (managed intersect targets) + deny)
     }
 
-    /** 用户主动粘贴：Ctrl + V、Ctrl + Shift + V、Shift + Insert。 */
+    /** 用户主动粘贴：Ctrl + V、Ctrl + Shift + V、Shift + Insert、粘贴键。 */
     fun isPaste(combo: KeyCombo): Boolean = when (combo.keyCode) {
+        KeyEvent.KEYCODE_PASTE -> combo.modifiers == 0
         KeyEvent.KEYCODE_V -> combo.modifiers == KeyCombo.MOD_CTRL || combo.modifiers == (KeyCombo.MOD_CTRL or KeyCombo.MOD_SHIFT)
         KeyEvent.KEYCODE_INSERT -> combo.modifiers == KeyCombo.MOD_SHIFT
         else -> false

@@ -474,7 +474,7 @@ class AppGraph private constructor(context: Context) {
         shizuku = shizuku,
         managed = { settingsRepository.settings.value.clipGuardManaged },
         saveManaged = { set -> settingsRepository.update { it.copy(clipGuardManaged = set) } },
-        focusedPackage = { accessibility.focusedEditorPackage() ?: accessibility.foregroundPackage.value },
+        focusedPackages = { listOfNotNull(accessibility.focusedEditorPackage(), accessibility.activeWindowPackage()) },
         onNotice = { pkg ->
             clipBubble.notice(packages.iconOf(pkg), translate("已拦截读取剪贴板") + " · " + packages.labelOf(pkg)) {
                 clipGuard.markSeen()

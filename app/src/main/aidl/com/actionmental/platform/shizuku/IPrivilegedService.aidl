@@ -33,7 +33,7 @@ interface IPrivilegedService {
     /** 不再盯：主进程之后的死亡不再拉起。 */
     void unguard() = 12;
     /**
-     * 设定这些应用读剪贴板的 appops 模式（packages 与 uids 一一对应）：allow 为真恢复默认，否则 ignore。
+     * 设定这些应用读剪贴板的 appops 模式（packages 与 uids 一一对应）：allow 为真改回 allow（出厂默认），否则 ignore。
      * 返回空串表示全部成功，否则是第一个失败的原因。
      */
     String setClipboardReads(in String[] packages, in int[] uids, boolean allow) = 13;

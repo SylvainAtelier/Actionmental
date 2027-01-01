@@ -174,7 +174,8 @@ class PrivilegedUserService : IPrivilegedService.Stub() {
 
     override fun setClipboardReads(packages: Array<String>, uids: IntArray, allow: Boolean): String {
         if (packages.size != uids.size) return "应用列表不完整"
-        val mode = if (allow) ShellAppOps.MODE_DEFAULT else ShellAppOps.MODE_IGNORED
+        // 这个 op 的出厂默认就是 allow。不能写 MODE_DEFAULT：ClipboardService 只认 MODE_ALLOWED，default 等于拒读
+        val mode = if (allow) ShellAppOps.MODE_ALLOWED else ShellAppOps.MODE_IGNORED
         var error = ""
         packages.forEachIndexed { i, pkg ->
             try {

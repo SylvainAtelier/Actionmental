@@ -39,7 +39,13 @@ internal class ShellAppOps {
         service.javaClass.getMethod("checkOperation", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java)
     }
 
+    /** 明确改模式时撤掉这个应用还没到点的「改回 ignore」：否则刚放行的应用 1.5 秒后又被拒掉，且不再归屏障管。 */
     fun setMode(uid: Int, pkg: String, mode: Int) {
+        timer.removeCallbacksAndMessages(pkg.intern())
+        write(uid, pkg, mode)
+    }
+
+    private fun write(uid: Int, pkg: String, mode: Int) {
         setModeMethod.invoke(service, OP_READ_CLIPBOARD, uid, pkg, mode)
     }
 
@@ -54,8 +60,8 @@ internal class ShellAppOps {
         // MessageQueue 按引用比对 token，binder 每次送来的都是新字符串
         val token = pkg.intern()
         timer.removeCallbacksAndMessages(token)
-        setMode(uid, pkg, MODE_ALLOWED)
-        timer.postAtTime({ runCatching { setMode(uid, pkg, MODE_IGNORED) } }, token, android.os.SystemClock.uptimeMillis() + windowMs)
+        write(uid, pkg, MODE_ALLOWED)
+        timer.postAtTime({ runCatching { write(uid, pkg, MODE_IGNORED) } }, token, android.os.SystemClock.uptimeMillis() + windowMs)
     }
 
     // --- 监听被拒 -----------------------------------------------------------
@@ -114,7 +120,6 @@ internal class ShellAppOps {
         const val OP_READ_CLIPBOARD = 29
         const val MODE_ALLOWED = 0
         const val MODE_IGNORED = 1
-        const val MODE_DEFAULT = 3
         private const val CALLBACK_DESCRIPTOR = "com.android.internal.app.IAppOpsNotedCallback"
     }
 }

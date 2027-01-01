@@ -21,11 +21,22 @@ class ClipGuardPolicyTest {
             installed = setOf("a", "b", "user.denied", "allowed"),
             allowed = setOf("allowed"),
             managed = emptySet(),
-            modes = mapOf("a" to MODE_DEFAULT, "b" to MODE_ALLOWED, "user.denied" to MODE_IGNORED, "allowed" to MODE_DEFAULT),
+            modes = mapOf("a" to MODE_DEFAULT, "b" to MODE_ALLOWED, "user.denied" to MODE_IGNORED, "allowed" to MODE_ALLOWED),
         )
         assertEquals(setOf("a", "b"), plan.deny)
         assertEquals(setOf("a", "b"), plan.managed)
         assertTrue(plan.release.isEmpty())
+    }
+
+    @Test
+    fun appsLeftInDefaultModeAreRestoredToAllow() {
+        val modes = mapOf("allowed" to MODE_DEFAULT, "user.denied" to MODE_IGNORED)
+        val on = ClipGuardPolicy.reconcile(true, modes.keys, setOf("allowed"), emptySet(), modes)
+        assertEquals(setOf("allowed"), on.release)
+        assertTrue(on.deny.isEmpty())
+
+        val off = ClipGuardPolicy.reconcile(false, modes.keys, emptySet(), emptySet(), modes)
+        assertEquals(setOf("allowed"), off.release)
     }
 
     @Test

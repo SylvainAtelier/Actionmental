@@ -28,8 +28,8 @@ import kotlinx.coroutines.withContext
 /**
  * 剪贴板读取屏障：第三方应用的 READ_CLIPBOARD 改成 ignore，用户按粘贴键时只给焦点所在的应用放行一小会儿。
  *
- * 粘贴键在按键线程上被拦下，后台先放行再把同一个组合键注入回去 —— 放行一定赶在应用读剪贴板之前，
- * 按键线程上也不做 binder 调用。面板的「写进输入框」走无障碍输入通道，应用自己不读剪贴板，不受屏障影响。
+ * 屏障生效时粘贴键一律在按键线程上被拦下，后台先放行再把同一个组合键注入回去 —— 放行一定赶在应用读剪贴板之前，
+ * 按键线程上也不做 binder 调用。放行对象是所有可能持有焦点的受管应用：系统读取时自己还要查焦点，多放行不会多泄露。面板的「写进输入框」走无障碍输入通道，应用自己不读剪贴板，不受屏障影响。
  *
  * appops 会落盘：特权服务断开时拒读照旧生效，只是放行不了，这一点如实摆在 [State.degraded] 上。
  */
@@ -39,8 +39,8 @@ class ClipGuard(
     private val shizuku: ShizukuManager,
     private val managed: () -> Set<String>,
     private val saveManaged: suspend (Set<String>) -> Unit,
-    /** 输入焦点所在的应用；拿不到时退回前台应用。 */
-    private val focusedPackage: () -> String?,
+    /** 可能持有焦点的应用：输入框所在的、活动窗口所在的。小窗、分屏下前台应用那个值会过期，不能只靠它。 */
+    private val focusedPackages: suspend () -> Collection<String>,
     private val onNotice: (packageName: String) -> Unit,
     private val onEvent: (warn: Boolean, message: String, detail: String) -> Unit,
 ) {
@@ -137,14 +137,16 @@ class ClipGuard(
 
     /**
      * 按键线程：粘贴键要不要由屏障接手。接手就吞掉这颗键，放行之后再注入一遍。
-     * 前台应用不归屏障管、特权服务此刻不在时都不接手 —— 原样放行，绝不让这颗键哑掉。
+     * 特权服务此刻不在就不接手 —— 原样放行，绝不让这颗键哑掉。
+     * 不按前台应用挑着接手：那个值在小窗、分屏下会过期，猜错一次就是一次粘贴不出东西。
      */
     fun interceptPaste(combo: KeyCombo, foreground: String?): Boolean {
-        if (!_state.value.active || !ClipGuardPolicy.isPaste(combo)) return false
-        if (foreground == null || foreground !in managed() || !shizuku.clipboardReady()) return false
+        if (!_state.value.active || !ClipGuardPolicy.isPaste(combo) || !shizuku.clipboardReady()) return false
         scope.launch(Dispatchers.IO) {
-            val target = focusedPackage()?.takeIf { it in managed() } ?: foreground
-            uids[target]?.let { uid ->
+            val protected = managed()
+            val targets = (focusedPackages() + listOfNotNull(foreground)).filterTo(LinkedHashSet()) { it in protected }
+            for (target in targets) {
+                val uid = uids[target] ?: continue
                 shizuku.allowClipboardReadFor(target, uid, ClipGuardPolicy.PASTE_WINDOW_MS)
                     .onFailure { onEvent(true, "粘贴放行失败", target + " · " + it.message.orEmpty()) }
             }

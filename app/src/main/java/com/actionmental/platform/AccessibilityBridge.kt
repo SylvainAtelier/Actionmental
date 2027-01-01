@@ -13,6 +13,9 @@ import android.text.TextUtils
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.annotation.RequiresApi
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -232,6 +235,18 @@ class AccessibilityBridge(private val context: Context) {
     fun focusedEditorPackage(): String? =
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) null
         else runCatching { service?.inputMethod?.currentInputEditorInfo?.packageName }.getOrNull()
+
+    /**
+     * 活动窗口（持有焦点的那个）属于哪个应用。要向那个应用取根节点，是一次跨进程调用，
+     * 对方卡住时不能跟着等，超时就当不知道。
+     */
+    suspend fun activeWindowPackage(timeoutMs: Long = 150): String? {
+        val result = CompletableDeferred<String?>()
+        Dispatchers.IO.asExecutor().execute {
+            result.complete(runCatching { service?.rootInActiveWindow?.packageName?.toString() }.getOrNull())
+        }
+        return withTimeoutOrNull(timeoutMs) { result.await() }
+    }
 
     fun onInputStarted() { _inputLive.value = true }
     fun onInputFinished() { _inputLive.value = false }
